@@ -21,7 +21,8 @@ type UDPSocket struct {
 	*NetSocket
 }
 
-// NewUDPSocket4 creates a new IPv4 UDP socket with SO_REUSEADDR, SO_REUSEPORT, and SO_ZEROCOPY.
+// NewUDPSocket4 creates an IPv4 UDP socket with SO_REUSEADDR and SO_REUSEPORT.
+// On Linux it also tries to enable SO_ZEROCOPY.
 func NewUDPSocket4() (*UDPSocket, error) {
 	sock, err := NewNetSocket(zcall.AF_INET, zcall.SOCK_DGRAM, zcall.IPPROTO_UDP)
 	if err != nil {
@@ -34,7 +35,8 @@ func NewUDPSocket4() (*UDPSocket, error) {
 	return &UDPSocket{NetSocket: sock}, nil
 }
 
-// NewUDPSocket6 creates a new IPv6 UDP socket with SO_REUSEADDR, SO_REUSEPORT, and SO_ZEROCOPY.
+// NewUDPSocket6 creates an IPv6 UDP socket with SO_REUSEADDR and SO_REUSEPORT.
+// On Linux it also tries to enable SO_ZEROCOPY.
 func NewUDPSocket6() (*UDPSocket, error) {
 	sock, err := NewNetSocket(zcall.AF_INET6, zcall.SOCK_DGRAM, zcall.IPPROTO_UDP)
 	if err != nil {
@@ -61,7 +63,8 @@ func applyUDPDefaults(fd *iofd.FD) error {
 //go:nosplit
 func (s *UDPSocket) Protocol() UnderlyingProtocol { return UnderlyingProtocolDgram }
 
-// Read receives one datagram and discards any bytes that do not fit in buf.
+// Read receives one datagram by default. On Linux, UDP_GRO can combine
+// several datagrams in one read. Read discards any bytes that do not fit in buf.
 func (s *UDPSocket) Read(buf []byte) (int, error) {
 	return s.recvFrom(buf, nil, nil)
 }
@@ -76,7 +79,8 @@ func (s *UDPSocket) RecvFrom(buf []byte) (int, *UDPAddr, error) {
 	return n, decodeUDPAddr(&rsa), nil
 }
 
-// Write sends one datagram to the connected peer, including an empty datagram.
+// Write sends one datagram to the connected peer by default, even if buf is
+// empty. On Linux, UDP_SEGMENT can split a large write into several datagrams.
 func (s *UDPSocket) Write(buf []byte) (int, error) {
 	return s.sendConnected(buf)
 }
@@ -145,7 +149,8 @@ func (c *UDPConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// ReadFrom reads a datagram and returns its sender's address when available.
+// ReadFrom works like [UDPConn.Read] and also returns the sender's address
+// when available.
 func (c *UDPConn) ReadFrom(buf []byte) (int, Addr, error) {
 	var n int
 	var addr *UDPAddr
@@ -168,12 +173,16 @@ func (c *UDPConn) WriteTo(buf []byte, addr Addr) (int, error) {
 	return adaptiveWrite(func() (int, error) { return c.UDPSocket.SendTo(buf, udpAddr) }, &c.deadline)
 }
 
-// Read receives one datagram. An empty buf still consumes a queued datagram.
+// Read consumes one datagram by default, even if buf is empty.
+// On Linux, UDP_GRO can combine several datagrams in one read.
+// Any bytes of the combined message that do not fit in buf are discarded.
 func (c *UDPConn) Read(buf []byte) (int, error) {
 	return adaptiveRead(func() (int, error) { return c.UDPSocket.Read(buf) }, &c.deadline)
 }
 
-// Write sends one datagram to the connected peer. An empty buf sends an empty datagram.
+// Write sends one datagram to the connected peer by default.
+// An empty buf sends an empty datagram. On Linux, UDP_SEGMENT can split
+// a large write into several datagrams.
 func (c *UDPConn) Write(buf []byte) (int, error) {
 	return adaptiveWrite(func() (int, error) { return c.UDPSocket.Write(buf) }, &c.deadline)
 }

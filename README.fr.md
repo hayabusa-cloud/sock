@@ -52,7 +52,9 @@ n, err = receiver.Read(buf[:])
 fmt.Println(n, err)
 ```
 
-L’[exemple](example_linux_test.go) affiche `0 true` puis `0 <nil>`. `DialUDP4` fixe le correspondant pour `Read` et `Write`. Pour répondre à plusieurs clients, utilisez `ReadFrom` et passez l’adresse de l’émetteur à `WriteTo`. Prévoyez un tampon assez grand pour le plus long datagramme attendu. Les octets qui dépassent sa capacité sont perdus et même un tampon de taille nulle retire un datagramme de la file. [Exemples d’écho UDP](examples/udp_test.go)
+L’[exemple](example_linux_test.go) affiche `0 true` puis `0 <nil>`. `DialUDP4` définit le correspondant pour `Read` et `Write`. Pour répondre à plusieurs clients, passez à `WriteTo` l’adresse de l’émetteur renvoyée par `ReadFrom`. [Exemples d’écho UDP](examples/udp_test.go)
+
+Par défaut, chaque lecture réussie retire un datagramme de la file, même avec un tampon de taille nulle. Dimensionnez le tampon en fonction du plus grand datagramme attendu. Les octets qui dépassent sa capacité sont perdus.
 
 ## Flux TCP
 
@@ -161,6 +163,8 @@ for len(in) > 0 {
 ```
 
 L’exemple affiche `4 0` et `0 0` dans un ordre quelconque. `N` compte les octets de charge utile répartis dans `Buffers` et `NN` les octets de contrôle. Lisez les données de contrôle dans `OOB[:NN]` et examinez `Flags` pour vérifier si la charge utile (`MSG_TRUNC`) ou les données de contrôle (`MSG_CTRUNC`) ont été tronquées. Pour un seul message accompagné de données de contrôle, utilisez `ReadMsgUDP` ou `WriteMsgUDP`.
+
+`UDP_SEGMENT` peut découper un message en plusieurs datagrammes à l’envoi. `UDP_GRO` peut regrouper plusieurs datagrammes en un seul message à la réception. Prévoyez assez de place pour toute la charge utile et utilisez la taille de segment indiquée dans le message de contrôle `UDP_GRO` pour séparer les datagrammes.
 
 ## Sockets de domaine Unix
 

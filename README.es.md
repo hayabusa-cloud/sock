@@ -52,7 +52,9 @@ n, err = receiver.Read(buf[:])
 fmt.Println(n, err)
 ```
 
-El [ejemplo](example_linux_test.go) imprime `0 true` y después `0 <nil>`. `DialUDP4` fija el extremo remoto para `Read` y `Write`. Para atender a varios clientes, usa `ReadFrom` y pasa la dirección del emisor a `WriteTo`. Reserva espacio para el mayor datagrama que necesites recibir. Los bytes que no quepan se descartan y hasta un búfer de longitud cero consume un datagrama de la cola. [Ejemplos de eco UDP](examples/udp_test.go)
+El [ejemplo](example_linux_test.go) imprime `0 true` y después `0 <nil>`. `DialUDP4` establece el extremo remoto para `Read` y `Write`. Para atender a varios clientes, pasa a `WriteTo` la dirección del emisor que devuelve `ReadFrom`. [Ejemplos de eco UDP](examples/udp_test.go)
+
+De forma predeterminada, cada lectura correcta consume un datagrama, incluso si el búfer tiene longitud cero. Reserva espacio para el datagrama más grande que esperes recibir. Los bytes que no quepan se descartan.
 
 ## Flujos TCP
 
@@ -161,6 +163,8 @@ for len(in) > 0 {
 ```
 
 El ejemplo imprime `4 0` y `0 0` en cualquier orden. `N` cuenta los bytes de carga útil de todos los búferes de `Buffers` y `NN` cuenta los bytes de control. Lee los datos de control de `OOB[:NN]` y comprueba en `Flags` si se truncaron la carga útil (`MSG_TRUNC`) o los datos de control (`MSG_CTRUNC`). Para un solo mensaje con datos de control, usa `ReadMsgUDP` o `WriteMsgUDP`.
+
+`UDP_SEGMENT` puede dividir un mensaje saliente en varios datagramas. `UDP_GRO` puede agrupar varios datagramas en un solo mensaje al recibirlos. Reserva espacio para toda la carga útil y usa el tamaño de segmento indicado en el mensaje de control `UDP_GRO` para separar los datagramas.
 
 ## Sockets de dominio Unix
 

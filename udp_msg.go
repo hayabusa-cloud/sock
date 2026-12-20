@@ -17,8 +17,11 @@ import (
 // copied into b, the number of bytes copied into oob, the flags set on the
 // message, and the source address of the message.
 //
-// This method supports ancillary data (control messages) for advanced use cases
-// such as receiving packet info, timestamps, or other socket options.
+// Check flags for MSG_TRUNC (payload) and MSG_CTRUNC (control data).
+// If a UDP_GRO control message is present in oob[:oobn], its segment size
+// tells you how to split b[:n] into datagrams. See [SetUDPGRO].
+//
+// Other control messages can carry packet information and timestamps.
 // The packages golang.org/x/net/ipv4 and golang.org/x/net/ipv6 can be used
 // to manipulate IP-level socket options in oob.
 //

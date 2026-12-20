@@ -23,7 +23,8 @@ type TCPSocket struct {
 	*NetSocket
 }
 
-// NewTCPSocket4 creates a new IPv4 TCP socket with SO_REUSEADDR, SO_REUSEPORT, and SO_ZEROCOPY.
+// NewTCPSocket4 creates an IPv4 TCP socket with SO_REUSEADDR and SO_REUSEPORT.
+// On Linux it also tries to enable SO_ZEROCOPY.
 func NewTCPSocket4() (*TCPSocket, error) {
 	sock, err := NewNetSocket(zcall.AF_INET, zcall.SOCK_STREAM, zcall.IPPROTO_TCP)
 	if err != nil {
@@ -36,7 +37,8 @@ func NewTCPSocket4() (*TCPSocket, error) {
 	return &TCPSocket{NetSocket: sock}, nil
 }
 
-// NewTCPSocket6 creates a new IPv6 TCP socket with SO_REUSEADDR, SO_REUSEPORT, and SO_ZEROCOPY.
+// NewTCPSocket6 creates an IPv6 TCP socket with SO_REUSEADDR and SO_REUSEPORT.
+// On Linux it also tries to enable SO_ZEROCOPY.
 func NewTCPSocket6() (*TCPSocket, error) {
 	sock, err := NewNetSocket(zcall.AF_INET6, zcall.SOCK_STREAM, zcall.IPPROTO_TCP)
 	if err != nil {
