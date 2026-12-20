@@ -7,6 +7,7 @@
 package sock_test
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -14,21 +15,9 @@ import (
 	"code.hybscloud.com/sock"
 )
 
-// TestUDPEchoAdaptive demonstrates a UDP echo server and client using
-// unconnected mode with ReadFrom/WriteTo and adaptive I/O.
-//
-// Contrast with net:
-//
-//	net.ListenPacket("udp", ":0"):
-//	  - ReadFrom blocks the caller until a datagram arrives, close, or deadline
-//	  - WriteTo waits inside the runtime-managed readiness path when needed
-//	  - The runtime network poller manages readiness and deadlines
-//
-//	sock.ListenUDP4:
-//	  - ReadFrom returns (0, nil, iox.ErrWouldBlock) immediately when empty
-//	  - SetDeadline activates adaptive retry inside sock
-//	  - The fd stays at the sock boundary: retry policy stays explicit
-//	  - Returns both UDPConn (for ReadFrom/WriteTo) — no separate Listener type
+// TestUDPEchoAdaptive uses two unconnected sockets. ReadFrom supplies the
+// return address for each reply. Both peers set deadlines so sock can
+// retry with backoff while a queue is empty or full.
 func TestUDPEchoAdaptive(t *testing.T) {
 	// 1. Server: bind to ephemeral port (unconnected mode).
 	// Unlike TCP, UDP uses UDPConn for both listening and communication.
@@ -87,17 +76,9 @@ func TestUDPEchoAdaptive(t *testing.T) {
 	}
 }
 
-// TestUDPConnectedMode demonstrates connected UDP sockets.
-//
-// A connected UDP socket (via DialUDP4) restricts communication to a single
-// peer, enabling Read/Write instead of ReadFrom/WriteTo:
-//   - The kernel filters incoming datagrams by source address
-//   - Write implicitly sends to the connected peer (no address needed)
-//   - Read only receives from the connected peer
-//   - ICMP errors (port unreachable) are delivered to the socket
-//
-// net.DialUDP does the same, but the underlying FD is managed by the runtime.
-// sock.DialUDP4 gives direct FD access for io_uring submission.
+// TestUDPConnectedMode gives the client one peer. Write uses that peer as
+// its destination and the kernel filters incoming datagrams by source.
+// The server still uses ReadFrom and WriteTo to handle different clients.
 func TestUDPConnectedMode(t *testing.T) {
 	// 1. Server: unconnected mode (accepts from any client).
 	srv, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
@@ -150,15 +131,8 @@ func TestUDPConnectedMode(t *testing.T) {
 	}
 }
 
-// TestUDPNonBlockingSemantics demonstrates pure non-blocking UDP.
-//
-// Without deadlines:
-//   - ReadFrom returns (0, nil, iox.ErrWouldBlock) immediately
-//   - WriteTo returns immediately (UDP rarely blocks on send, but can if
-//     the socket send buffer is full)
-//
-// The FD is available via conn.FD().Raw() for external event notification
-// (epoll, io_uring IORING_OP_RECVMSG, etc.).
+// TestUDPNonBlockingSemantics leaves the deadline unset. After a read stalls,
+// a caller can watch the bound socket for readability and retry ReadFrom.
 func TestUDPNonBlockingSemantics(t *testing.T) {
 	srv, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {
@@ -168,9 +142,9 @@ func TestUDPNonBlockingSemantics(t *testing.T) {
 
 	// No deadline → ReadFrom returns immediately with ErrWouldBlock.
 	var buf [64]byte
-	_, _, err = srv.ReadFrom(buf[:])
-	if err != iox.ErrWouldBlock {
-		t.Fatalf("ReadFrom empty socket: got %v, want iox.ErrWouldBlock", err)
+	n, from, err := srv.ReadFrom(buf[:])
+	if n != 0 || from != nil || !iox.IsWouldBlock(err) {
+		t.Fatalf("empty queue: got (%d, %v, %v), want (0, nil, iox.ErrWouldBlock)", n, from, err)
 	}
 
 	// FD access for event-loop integration.
@@ -179,4 +153,55 @@ func TestUDPNonBlockingSemantics(t *testing.T) {
 		t.Fatal("expected valid fd")
 	}
 	t.Logf("udp fd=%d (usable for io_uring IORING_OP_RECVMSG)", fd)
+}
+
+// TestUDPBatch sends two datagrams. The first has two buffers and the
+// second has no payload. Both consume one entry in the receive batch.
+func TestUDPBatch(t *testing.T) {
+	receiver, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.Close()
+	sender, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+
+	dst := receiver.LocalAddr().(*sock.UDPAddr)
+	pending := []sock.UDPMessage{
+		{Addr: dst, Buffers: [][]byte{[]byte("pi"), []byte("ng")}},
+		{Addr: dst},
+	}
+	sender.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	for len(pending) > 0 {
+		k, err := sender.SendMessagesAdaptive(pending)
+		pending = pending[k:] // A short batch leaves whole datagrams to send.
+		if err != nil {
+			t.Fatalf("send: %v (%d left)", err, len(pending))
+		}
+	}
+
+	in := []sock.UDPMessage{
+		{Buffers: [][]byte{make([]byte, 8)}},
+		{Buffers: [][]byte{make([]byte, 8)}},
+	}
+	receiver.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for received := 0; received < len(in); {
+		k, err := receiver.RecvMessagesAdaptive(in[received:])
+		received += k // Even a message with N == 0 advances the count.
+		if err != nil {
+			t.Fatalf("receive: %v (%d received)", err, received)
+		}
+	}
+	// UDP does not guarantee delivery order. Check the two payloads as a set.
+	var got []string
+	for _, msg := range in {
+		got = append(got, string(msg.Buffers[0][:msg.N]))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"", "ping"}) {
+		t.Errorf("received %q, want one empty datagram and one ping", got)
+	}
 }

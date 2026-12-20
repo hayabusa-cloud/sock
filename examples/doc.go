@@ -4,29 +4,16 @@
 
 //go:build linux
 
-// Package sock_test provides user-facing examples for using
-// `code.hybscloud.com/sock`.
+// Package sock_test shows how callers choose who waits for socket readiness.
 //
-// The examples stay at the same boundary available to application code. They
-// create sockets with `sock`, observe `iox.ErrWouldBlock` in pure non-blocking
-// mode, use `iox.Backoff` in caller-owned retry loops, enable deadline-driven
-// adaptive retry inside `sock`, and hand raw file descriptors to caller-owned
-// loops or runtimes above `sock`. The direct examples mainly surface the
-// `iox.ErrWouldBlock` / `sock.ErrInProgress` boundary; the wider `iox`
-// classifier surface (`iox.ErrMore`, `iox.Classify`, `iox.IsSemantic`,
-// `iox.IsProgress`) remains relevant for helpers layered above `sock`.
+//   - tcp_test.go shows how to handle an empty queue and use deadlines
+//     to exchange a fixed number of bytes or read a stream to EOF.
+//   - udp_test.go replies to a sender, connects to a single peer, and
+//     counts messages in a batch that includes an empty datagram.
+//   - event_loop_test.go polls Accept with iox.Backoff, hands each
+//     connection to a handler, and identifies the descriptors for io_uring.
 //
-// # Reading Order
+// Run the examples on Linux with:
 //
-// Start with these files:
-//
-//  1. `tcp_test.go` for stream dial/listen flow, adaptive deadlines, and
-//     non-blocking semantics.
-//  2. `udp_test.go` for unconnected and connected datagram flow.
-//  3. `event_loop_test.go` for a caller-owned accept loop, `iox.Backoff`,
-//     and borrowing a descriptor with `FD().Raw()`.
-//
-// Run the examples with:
-//
-//	go test -v code.hybscloud.com/sock/examples
+//	go test -count=1 -timeout=120s -v code.hybscloud.com/sock/examples
 package sock_test

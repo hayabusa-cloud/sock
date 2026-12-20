@@ -15,38 +15,10 @@ import (
 	"code.hybscloud.com/sock"
 )
 
-// TestEventLoopEcho demonstrates the minimal accept-loop pattern in caller code
-// above sock while preserving the historical sox lineage for the same control
-// shape.
-//
-// Architecture:
-//
-//	sock provides:
-//	  - Non-blocking socket primitives (default: returns iox.ErrWouldBlock)
-//	  - Direct FD access (conn.FD().Raw()) for kernel I/O submission
-//	  - Zero-allocation address handling
-//
-//	Code above sock provides:
-//	  - Accept / dispatch policy
-//	  - Connection lifecycle and handler scheduling
-//	  - Optional io_uring submission and completion handling
-//
-// In code.hybscloud.com/sox, you would write:
-//
-//	iface, _ := sox.New()
-//	iface.OnAccept(func(ctx context.Context, conn, ln sox.Socket) {
-//	    // New connection accepted via io_uring multishot.
-//	})
-//	iface.OnData(func(ctx context.Context, reply sox.PollWriter, req sox.PollReader) {
-//	    iox.Copy(reply, req)
-//	})
-//	iface.Listen(ctx, "tcp", ":8080")
-//	iface.Start(ctx)
-//
-// This loop retries Accept after backoff and dispatches each connection to a
-// goroutine. A readiness loop can retry Accept when the listener is readable.
-// A runtime that submits an ordinary io_uring accept gets the new connection
-// descriptor from the successful completion.
+// TestEventLoopEcho polls the listener and hands each accepted connection
+// to a handler. The original code.hybscloud.com/sox loop dispatched io_uring
+// completions to HandleAccept and HandleData. Here the caller owns that
+// dispatch, the wait between attempts, and shutdown.
 func TestEventLoopEcho(t *testing.T) {
 	ln, err := sock.ListenTCP4(&sock.TCPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {
@@ -55,19 +27,11 @@ func TestEventLoopEcho(t *testing.T) {
 	defer ln.Close()
 	srvAddr := ln.Addr().(*sock.TCPAddr)
 
-	const numClients = 3
-	var wg sync.WaitGroup
-
-	// Event loop: polls for new connections and dispatches handlers.
-	// In sox, this shape was driven by a single-threaded io_uring_enter() loop.
-	// A uring-based runtime would drive the same boundary from CQEs instead of
-	// using sleep/retry in a goroutine.
+	const msg = "ping"
+	var server, clients sync.WaitGroup
 	stop := make(chan struct{})
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		var acceptBackoff iox.Backoff
+	server.Go(func() {
+		var backoff iox.Backoff
 		for {
 			select {
 			case <-stop:
@@ -76,83 +40,59 @@ func TestEventLoopEcho(t *testing.T) {
 			}
 
 			conn, err := ln.Accept()
-			if err == iox.ErrWouldBlock {
-				// The queue is empty. Back off before the next accept attempt.
-				acceptBackoff.Wait()
+			if iox.IsWouldBlock(err) {
+				// With readiness notifications, wait for readability here.
+				backoff.Wait()
 				continue
 			}
 			if err != nil {
+				t.Errorf("Accept: %v", err)
 				return
 			}
-			acceptBackoff.Reset()
+			backoff.Reset()
 
-			// Dispatch the accepted connection into application code.
-			// In sox, this path became HandleAccept -> HandleData.
-			go handleConn(conn)
+			// The handler owns this connection. The listener stays with the loop.
+			server.Go(func() {
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(2 * time.Second))
+				if err := echoFixed(conn, len(msg)); err != nil {
+					t.Errorf("echo: %v", err)
+				}
+			})
 		}
-	}()
+	})
 
-	// Spawn clients.
-	results := make(chan string, numClients)
-	for i := range numClients {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+	for id := range 3 {
+		clients.Go(func() {
 			dialer := sock.TCPDialer{Timeout: 3 * time.Second}
 			client, err := dialer.Dial4(nil, srvAddr)
 			if err != nil {
-				t.Errorf("client %d Dial: %v", id, err)
+				t.Errorf("client %d Dial4: %v", id, err)
 				return
 			}
 			defer client.Close()
 
-			const msg = "ping"
-			client.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			client.SetDeadline(time.Now().Add(2 * time.Second))
 			if err := copyString(client, msg); err != nil {
 				t.Errorf("client %d Write: %v", id, err)
 				return
 			}
-
-			client.SetReadDeadline(time.Now().Add(2 * time.Second))
 			echo, err := readStringN(client, len(msg))
 			if err != nil {
 				t.Errorf("client %d Read: %v", id, err)
 				return
 			}
-			results <- echo
-		}(i)
-	}
-
-	// Collect results.
-	for range numClients {
-		select {
-		case echo := <-results:
-			if echo != "ping" {
-				t.Errorf("echo: got %q, want %q", echo, "ping")
+			if echo != msg {
+				t.Errorf("client %d echo: got %q, want %q", id, echo, msg)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("timeout waiting for echo")
-		}
+		})
 	}
 
+	// Even a failed client finishes its turn. Stop accepting, then let all
+	// handlers release their connections before the listener closes.
+	clients.Wait()
 	close(stop)
-
-	wg.Wait()
-}
-
-// handleConn is the per-connection application handler.
-//
-// In sox, the CQE dispatch path invoked HandleData(ctx, reply, request).
-// A runtime above sock may invoke this after readiness or completion dispatch.
-// Here the handler stages the request through an iox-compatible buffer and then
-// writes the staged bytes back with deadline-based adaptive I/O.
-func handleConn(conn *sock.TCPConn) {
-	defer conn.Close()
-
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if err := echoFixed(conn, len("ping")); err != nil {
-		return
-	}
+	server.Wait()
 }
 
 // TestFDExtractionForUring demonstrates extracting the raw fd from sock
@@ -200,16 +140,15 @@ func TestFDExtractionForUring(t *testing.T) {
 	}
 	t.Logf("TCP conn fd=%d → IORING_OP_SEND/RECV", connFd)
 
-	// All three fds are valid non-blocking file descriptors ready for io_uring
-	// submission. In sox, these descriptors could be registered via
-	// IORING_REGISTER_FILES. A uring-based runtime may register them as fixed
-	// files for lower per-op overhead.
-
-	// Accept the connection to clean up.
+	// This example borrows descriptors without submitting work to a ring.
+	// Accept returns a separate socket for the server end of the stream.
 	ln.SetDeadline(time.Now().Add(2 * time.Second))
 	srv, err := ln.Accept()
 	if err != nil {
 		t.Fatalf("Accept: %v", err)
 	}
-	srv.Close()
+	defer srv.Close()
+	if fd := srv.FD().Raw(); fd < 0 || fd == lnFd {
+		t.Fatalf("accepted fd=%d, listener fd=%d", fd, lnFd)
+	}
 }

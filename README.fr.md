@@ -5,300 +5,212 @@
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/sock/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/sock)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Types de socket sans allocation et machinerie d'adresses pour systèmes Unix en Go.
+E/S non bloquantes sur sockets et accès direct aux descripteurs de fichiers en Go sous Unix.
 
-Langue: [English](./README.md) | [简体中文](./README.zh-CN.md) | [Español](./README.es.md) | [日本語](./README.ja.md) | **Français**
+[English](./README.md) | [简体中文](./README.zh-CN.md) | [Español](./README.es.md) | [日本語](./README.ja.md) | **Français**
 
-## Vue d'ensemble
+## Vue d’ensemble
 
-`sock` fournit un encodage sockaddr sans allocation, des opérations de socket non bloquantes, le contrôle des options de socket et l'accès à `iofd.FD` pour l'intégration avec des runtimes d'I/O asynchrone.
+Le paquet `sock` est une bibliothèque Go qui fournit des sockets TCP, UDP et de domaine Unix en mode non bloquant. Il permet de choisir qui attend que le socket soit prêt. Une boucle d’événements peut tenter une lecture, traiter d’autres connexions et revenir à la première dès que les données arrivent. Une goroutine dédiée à une connexion peut fixer une échéance et laisser `sock` réessayer la lecture.
 
-## Opérations
-
-- **Adresses sans allocation** — Les types Sockaddr s'encodent directement en structures orientées noyau ; `Raw()` retourne un `unsafe.Pointer` sans marshaling ni allocation sur le tas.
-- **Syscalls sans surcharge** — Tous les chemins d'I/O utilisent des points d'entrée assembleur `zcall` qui appellent le noyau directement, sans passer par l'ordonnanceur du runtime Go.
-- **Support de protocoles** — TCP, UDP, SCTP, Unix domain (stream/dgram/seqpacket) et sockets IP bruts ; IPv4 et IPv6 pour chaque protocole.
-- **E/S adaptatives** — Par défaut, la lecture, l’écriture et l’acceptation des connexions sont non bloquantes. Si le socket n’est pas prêt, définir une échéance permet de réessayer à intervalles croissants.
-- **Prêt pour io_uring** — Chaque socket expose `FD() *iofd.FD` pour une intégration directe avec `uring`, `takt` et autres runtimes d'I/O asynchrone.
-- **I/O UDP par lots** — `SendMessages`/`RecvMessages` utilisent `sendmmsg(2)`/`recvmmsg(2)` pour traiter plusieurs datagrammes par syscall ; les variantes adaptatives ajoutent le support des deadlines.
-- **Requêtes de liens réseau** — `Links`, `LinkByName` et `LinkByIndex` fournissent une énumération Linux native des liens via `zcall` ; utilisés en interne pour la résolution des identifiants de zone IPv6.
-- **Contrôle des options de socket** — Aides typées pour SO_KEEPALIVE, TCP_NODELAY, SO_LINGER, TCP_USER_TIMEOUT, TCP_NOTSENT_LOWAT, SO_BUSY_POLL, UDP_SEGMENT, UDP_GRO, et plus.
-
-## Architecture
-
-### Interface Sockaddr
-
-L'interface `Sockaddr` est la base du traitement d'adresses sans allocation :
-
-```go
-type Sockaddr interface {
-    Raw() (unsafe.Pointer, uint32)  // Format noyau direct
-    Family() uint16                  // AF_INET, AF_INET6, AF_UNIX
-}
-```
-
-Les types d'adresse (`SockaddrInet4`, `SockaddrInet6`, `SockaddrUnix`) embarquent les structures noyau brutes et retournent des pointeurs directement, sans marshaling et sans allocation.
-
-### Hiérarchie des Types de Socket
-
-```
-NetSocket (base)
-├── TCPSocket → TCPConn, TCPListener
-├── UDPSocket → UDPConn
-├── SCTPSocket → SCTPConn, SCTPListener (Linux)
-├── UnixSocket → UnixConn, UnixListener
-└── RawSocket → RawConn (-tags rawsock, CAP_NET_RAW)
-```
-
-Pour utiliser io_uring ou d’autres mécanismes d’E/S asynchrones, `FD()` donne accès au `*iofd.FD` qui appartient au socket. Gardez le socket ouvert jusqu’à la fin des opérations utilisant ce descripteur ou l’interface renvoyée par `SyscallConn`. Utilisez `s.FD().Dup()` pour obtenir un descripteur que vous pouvez fermer séparément.
-
-### Intégration Noyau
-
-```
-Application
-    ↓
-sock.TCPConn.Write(data)
-    ↓
-iofd.FD.Write()
-    ↓
-zcall.Write() ← Point d'entrée assembleur (sans runtime Go)
-    ↓
-Noyau Linux
-```
-
-Le package `zcall` fournit des points d'entrée syscall bruts pour l'interaction directe avec le noyau depuis `sock`.
-
-### Sémantiques d'I/O Adaptative
-
-Le package suit le **Modèle de Progression à Trois Niveaux** (Strike-Spin-Adapt) pour l'I/O non bloquante :
-
-1. **Strike** : Appel système — accès direct au noyau via `zcall`
-2. **Spin** : Yield matériel — synchronisation atomique locale (`spin.Pause`)
-3. **Adapt** : Backoff logiciel — attente de disponibilité I/O externe (sommeil progressif)
-
-sock implémente **Strike** et **Adapt**. Spin n'est pas utilisé ici car les opérations socket attendent le noyau ou un pair réseau, pas des atomiques locaux.
-
-**Comportements clés :**
-
-- **Opérations non bloquantes par défaut** — `Read`, `Write` et `Accept` renvoient `iox.ErrWouldBlock` si le socket n’est pas prêt. Réessayez dès qu’une notification signale que le socket est prêt, ou utilisez `iox.Backoff` si votre boucle le sonde.
-- **Nouvelles tentatives avec échéance** — Appelez `SetDeadline` sur une connexion ou un socket d’écoute pour que `sock` gère l’attente entre les tentatives. Les connexions proposent aussi `SetReadDeadline` et `SetWriteDeadline`.
-- **Classification des résultats** — Le nombre d’octets et les valeurs renvoyées indiquent la progression. Les erreurs sémantiques guident la prochaine opération. `NetSocket.Connect` renvoie `sock.ErrInProgress` si la connexion est en cours d’établissement. Les fonctions de plus haut niveau utilisent aussi `iox.ErrMore`, `iox.Classify`, `iox.IsSemantic` et `iox.IsProgress`.
-- **Connexions TCP et SCTP** — Pendant l’établissement de la connexion, `DialTCP`, `DialSCTP` et leurs variantes IPv4 et IPv6 renvoient une connexion et une erreur `nil`. Dans ce cas, `TCPDialer` et `SCTPDialer` renvoient `(nil, sock.ErrInProgress)` si `Timeout == 0`.
-
-```go
-conn, err := sock.DialTCP4(nil, raddr)
-if err != nil {
-	return err
-}
-defer conn.Close()
-```
-
-Avec un délai positif, le dialer attend que la connexion soit établie. Dans cet exemple, il attend jusqu’à cinq secondes.
-
-```go
-dialer := &sock.TCPDialer{Timeout: 5 * time.Second}
-conn, err := dialer.Dial4(nil, raddr)
-if err != nil {
-	return err
-}
-defer conn.Close()
-```
+Même si la lecture renvoie zéro octet, la suite dépend du résultat. Avec un tampon de taille non nulle sur un socket UDP, `(0, iox.ErrWouldBlock)` indique que la file de réception est vide. Le résultat `(0, nil)` indique qu’un datagramme vide vient d’être reçu. Le compteur donne le nombre d’octets transférés. L’erreur et le type de socket déterminent la suite du traitement.
 
 ## Installation
+
+Utilisez Go 1.27 ou une version ultérieure. Les exemples s’exécutent en local avec la bibliothèque standard, `code.hybscloud.com/sock` et `code.hybscloud.com/iox`.
 
 ```bash
 go get code.hybscloud.com/sock
 ```
 
-## Utilisation
+## Datagrammes UDP
 
-### TCP
-
-En l’absence de connexion en attente, `Accept` renvoie `iox.ErrWouldBlock` par défaut. Le serveur fixe la même échéance sur la socket d’écoute et sur la connexion acceptée. Il dispose ainsi de cinq secondes au total pour accepter une connexion et lire les premiers octets.
+`ListenUDP4` lie un socket à une adresse. Le port zéro laisse le noyau choisir un port libre. Le premier appel à `Read` ci-dessous revient immédiatement. L’émetteur se connecte ensuite à ce port et envoie un datagramme vide avec `Write(nil)`. Une échéance de lecture permet au récepteur d’attendre son arrivée.
 
 ```go
-ln, err := sock.ListenTCP4(&sock.TCPAddr{Port: 8080})
+receiver, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
 if err != nil {
-	return 0, err
+	panic(err)
+}
+defer receiver.Close()
+
+var buf [1]byte
+n, err := receiver.Read(buf[:])
+fmt.Println(n, iox.IsWouldBlock(err))
+
+sender, err := sock.DialUDP4(nil, receiver.LocalAddr().(*sock.UDPAddr))
+if err != nil {
+	panic(err)
+}
+defer sender.Close()
+
+if _, err := sender.Write(nil); err != nil {
+	panic(err)
+}
+receiver.SetReadDeadline(time.Now().Add(2 * time.Second))
+n, err = receiver.Read(buf[:])
+fmt.Println(n, err)
+```
+
+L’[exemple](example_linux_test.go) affiche `0 true` puis `0 <nil>`. `DialUDP4` fixe le correspondant pour `Read` et `Write`. Pour répondre à plusieurs clients, utilisez `ReadFrom` et passez l’adresse de l’émetteur à `WriteTo`. Prévoyez un tampon assez grand pour le plus long datagramme attendu. Les octets qui dépassent sa capacité sont perdus et même un tampon de taille nulle retire un datagramme de la file. [Exemples d’écho UDP](examples/udp_test.go)
+
+## Flux TCP
+
+TCP préserve l’ordre des octets. Une seule écriture peut donner lieu à plusieurs lectures. Les deux extrémités doivent donc convenir d’un moyen de reconnaître une requête complète. Ici, chacune sait que `"ping"` occupe quatre octets. `iox.CopyNPolicy` cumule les octets transférés au fil des appels et le serveur affiche `4 ping <nil>`.
+
+```go
+ln, err := sock.ListenTCP4(&sock.TCPAddr{IP: sock.IPv4LoopBack})
+if err != nil {
+	panic(err)
 }
 defer ln.Close()
 
-deadline := time.Now().Add(5 * time.Second)
-ln.SetDeadline(deadline)
-conn, err := ln.Accept()
+dialer := sock.TCPDialer{Timeout: 2 * time.Second}
+client, err := dialer.Dial4(nil, ln.Addr().(*sock.TCPAddr))
 if err != nil {
-	return 0, err
+	panic(err)
+}
+defer client.Close()
+
+deadline := time.Now().Add(2 * time.Second)
+ln.SetDeadline(deadline)
+server, err := ln.Accept()
+if err != nil {
+	panic(err)
+}
+defer server.Close()
+
+client.SetWriteDeadline(deadline)
+server.SetReadDeadline(deadline)
+const msg = "ping"
+const size = int64(len(msg))
+if _, err := iox.CopyNPolicy(client, strings.NewReader(msg), size, iox.YieldPolicy{}); err != nil {
+	panic(err)
+}
+
+var received strings.Builder
+n, err := iox.CopyNPolicy(&received, server, size, iox.YieldPolicy{})
+fmt.Println(n, received.String(), err)
+```
+
+Le délai de connexion couvre la négociation initiale. L’exemple fixe ensuite la même échéance absolue pour l’acceptation, l’écriture et la lecture. `Accept` utilise l’échéance en vigueur au début de l’appel. Chaque connexion acceptée a ses propres échéances.
+
+Si la fin du flux (EOF) marque la fin de la requête, appelez `Shutdown(sock.SHUT_WR)` après l’envoi. Le correspondant peut lire jusqu’à EOF avec `iox.CopyPolicy` puis envoyer sa réponse. Lorsque l’émetteur a fini d’envoyer et que toutes les données ont été lues, une lecture avec un tampon de taille non nulle renvoie `(0, io.EOF)` sur `TCPConn` et `(0, nil)` sur le `NetSocket` sous-jacent ou sur `FD()`. [Exemples TCP](examples/tcp_test.go)
+
+### Connexions en cours d’établissement
+
+| Appel TCP ou SCTP | Résultat tant que la négociation est en cours |
+|---|---|
+| `NetSocket.Connect` | Renvoie `sock.ErrInProgress`. La tentative se poursuit sur ce socket. |
+| `DialTCP`, `DialSCTP` et leurs variantes IPv4 et IPv6 | Renvoient une connexion et `nil`. La négociation peut encore échouer. |
+| `TCPDialer` ou `SCTPDialer` avec `Timeout` à zéro | Ferme le socket et renvoie `(nil, sock.ErrInProgress)`. |
+| `Timeout` strictement positif | L’appel attend la réussite, l’échec ou l’expiration du délai. |
+
+## Disponibilité et nouvelles tentatives
+
+Sans échéance, `Read`, `Write` et `Accept` renvoient `iox.ErrWouldBlock` si le socket n’est pas prêt. Tenez compte du travail accompli avant de décider s’il faut attendre. Si le flux accepte `"pi"` lors de l’écriture de `"ping"`, il reste à envoyer `"ng"`. Continuez immédiatement si l’erreur vaut `nil`. Sur `iox.ErrWouldBlock`, attendez que le socket soit prêt pour l’écriture.
+
+- **Boucle d’événements.** Réessayez la lecture ou l’acceptation lorsque le socket est prêt en lecture, et l’écriture lorsqu’il est prêt en écriture. Si vous procédez par interrogation, appelez `iox.Backoff.Wait` quand l’opération ne peut plus avancer et `Reset` dès qu’elle progresse. La [boucle d’acceptation](examples/event_loop_test.go) confie chaque connexion à un gestionnaire et attend que tous aient terminé avant de s’arrêter.
+- **Échéance.** `SetReadDeadline` et `SetWriteDeadline` activent les nouvelles tentatives dans un seul sens. `SetDeadline` fixe les deux échéances d’une connexion. Si l’opération bloquerait encore au moment où l’appel constate que l’échéance est passée, il renvoie `sock.ErrTimedOut`. Passez `time.Time{}` pour supprimer une échéance.
+
+Dans le modèle Strike–Spin–Adapt, `sock` commence par un appel système non bloquant via `zcall` (Strike). La disponibilité dépend du noyau ou du correspondant. Avec une échéance, `sock` espace donc les tentatives par des pauses progressives (Adapt). Le niveau Spin concerne la contention locale.
+
+## Lots UDP sous Linux
+
+`SendMessages` et `RecvMessages` utilisent `sendmmsg` et `recvmmsg`. Chaque appel renvoie un nombre de messages et reste non bloquant même si une échéance est fixée. Les variantes `Adaptive` respectent l’échéance du sens de transfert concerné.
+
+Dans cet exemple, un socket s’envoie deux datagrammes. Les tampons `"pi"` et `"ng"` appartiennent à un même message. Le second message est vide. Chaque boucle avance de `k` entrées. Lorsqu’un appel ne traite qu’une partie du lot, l’appel suivant reprend au premier message restant.
+
+```go
+conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
+if err != nil {
+	panic(err)
 }
 defer conn.Close()
 
-conn.SetReadDeadline(deadline)
-return conn.Read(buf)
-```
-
-```go
-// Client
-conn, _ := sock.DialTCP4(nil, &sock.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080})
-conn.SetNoDelay(true)
-conn.Write(data)
-```
-
-### UDP
-
-```go
-// Serveur
-conn, _ := sock.ListenUDP4(&sock.UDPAddr{Port: 5353})
-n, addr, _ := conn.ReadFrom(buf)
-conn.WriteTo(response, addr)
-
-// Client
-conn, _ := sock.DialUDP4(nil, &sock.UDPAddr{IP: net.ParseIP("8.8.8.8"), Port: 53})
-conn.Write(query)
-conn.Read(response)
-```
-
-### SCTP (Linux uniquement)
-
-Pour accepter une association SCTP, utilisez `sock.ListenSCTP4(&sock.SCTPAddr{Port: 9000})` dans l’[exemple de serveur TCP](#tcp).
-
-```go
-// Client avec timeout
-dialer := &sock.SCTPDialer{Timeout: 5 * time.Second}
-conn, _ := dialer.Dial4(nil, &sock.SCTPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9000})
-conn.Write(data)
-```
-
-### Sockets de Domaine Unix
-
-Pour accepter une connexion Unix de type flux, utilisez `sock.ListenUnix("unix", &sock.UnixAddr{Name: "/tmp/app.sock"})` dans l’[exemple de serveur TCP](#tcp).
-
-```go
-// Datagramme
-conn, _ := sock.ListenUnixgram("unixgram", &net.UnixAddr{Name: "/tmp/app.dgram"})
-
-// Paire de sockets
-pair, _ := sock.UnixConnPair("unix")
-pair[0].Write([]byte("ping"))
-pair[1].Read(buf)
-```
-
-### Sockets Raw (nécessite -tags rawsock et CAP_NET_RAW)
-
-```go
-// ICMP ping
-sock, _ := sock.NewICMPSocket4()
-sock.SendTo(icmpPacket, &net.IPAddr{IP: net.ParseIP("8.8.8.8")})
-n, addr, _ := sock.RecvFrom(buf)
-```
-
-### Options de Socket
-
-```go
-// Réglage TCP
-conn.SetNoDelay(true)              // Désactiver l'algorithme de Nagle
-conn.SetKeepAlive(true)            // Activer les sondes keepalive
-conn.SetKeepAlivePeriod(30 * time.Second)
-
-// Tailles de buffer
-sock.SetSendBuffer(conn.FD(), 256*1024)
-sock.SetRecvBuffer(conn.FD(), 256*1024)
-
-// SO_LINGER pour RST immédiat à la fermeture
-sock.SetLinger(conn.FD(), true, 0)
-
-// TCP_USER_TIMEOUT pour détection de connexions mortes (Linux)
-sock.SetTCPUserTimeout(conn.FD(), 30000)  // 30 secondes en millisecondes
-
-// TCP_NOTSENT_LOWAT pour réduire la mémoire et la latence (Linux)
-sock.SetTCPNotsentLowat(conn.FD(), 16384)
-
-// SO_BUSY_POLL pour polling basse latence (Linux)
-sock.SetBusyPoll(conn.FD(), 50)  // 50 microsecondes
-```
-
-### Opérations UDP par Lots (Linux)
-
-```go
-// Envoyer plusieurs messages en un seul appel système
-msgs := []sock.UDPMessage{
-    {Addr: addr1, Buffers: [][]byte{data1}},
-    {Addr: addr2, Buffers: [][]byte{data2}},
+dst := conn.LocalAddr().(*sock.UDPAddr)
+pending := []sock.UDPMessage{
+	{Addr: dst, Buffers: [][]byte{[]byte("pi"), []byte("ng")}},
+	{Addr: dst},
 }
-n, _ := conn.SendMessages(msgs)
-
-// Recevoir plusieurs messages
-recvMsgs := []sock.UDPMessage{
-    {Buffers: [][]byte{make([]byte, 1500)}},
-    {Buffers: [][]byte{make([]byte, 1500)}},
+conn.SetDeadline(time.Now().Add(2 * time.Second))
+for len(pending) > 0 {
+	k, err := conn.SendMessagesAdaptive(pending)
+	pending = pending[k:]
+	if err != nil {
+		panic(err)
+	}
 }
-n, _ = conn.RecvMessages(recvMsgs)
 
-// UDP GSO (Generic Segmentation Offload)
-sock.SetUDPSegment(conn.FD(), 1400)  // Taille de segment
-
-// UDP GRO (Generic Receive Offload)
-sock.SetUDPGRO(conn.FD(), true)
+in := []sock.UDPMessage{
+	{Buffers: [][]byte{make([]byte, 8)}},
+	{Buffers: [][]byte{make([]byte, 8)}},
+}
+for len(in) > 0 {
+	k, err := conn.RecvMessagesAdaptive(in)
+	for _, msg := range in[:k] {
+		fmt.Println(msg.N, msg.NN)
+	}
+	in = in[k:]
+	if err != nil {
+		panic(err)
+	}
+}
 ```
 
-### Liens Réseau Linux
+L’exemple affiche `4 0` et `0 0` dans un ordre quelconque. `N` compte les octets de charge utile répartis dans `Buffers` et `NN` les octets de contrôle. Lisez les données de contrôle dans `OOB[:NN]` et examinez `Flags` pour vérifier si la charge utile (`MSG_TRUNC`) ou les données de contrôle (`MSG_CTRUNC`) ont été tronquées. Pour un seul message accompagné de données de contrôle, utilisez `ReadMsgUDP` ou `WriteMsgUDP`.
+
+## Sockets de domaine Unix
+
+`UnixConnPair` relie deux extrémités locales sans chemin dans le système de fichiers. Choisissez `"unix"` pour un flux, `"unixgram"` pour des datagrammes ou `"unixpacket"` pour des paquets séquencés. Cette paire échange un datagramme et l’exemple affiche `ping <nil>`.
 
 ```go
-links, _ := sock.Links()
-lo, _ := sock.LinkByName("lo")
-byIndex, _ := sock.LinkByIndex(lo.Index)
-```
-
-### Gestion des Erreurs
-
-```go
-// Lecture non bloquante avec iox.ErrWouldBlock
-n, err := conn.Read(buf)
-if err == iox.ErrWouldBlock {
-    // Noyau pas prêt, intégrer avec event loop ou réessayer plus tard
-    return
-}
+pair, err := sock.UnixConnPair("unixgram")
 if err != nil {
-    // Erreur réelle (connexion réinitialisée, fermée, etc.)
-    return
+	panic(err)
 }
+defer pair[0].Close()
+defer pair[1].Close()
 
-// Lecture bloquante avec deadline
-conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-n, err = conn.Read(buf)
-if err == sock.ErrTimedOut {
-    // Deadline dépassé
+if _, err := pair[0].Write([]byte("ping")); err != nil {
+	panic(err)
 }
+var buf [8]byte
+n, err := pair[1].Read(buf[:])
+fmt.Println(string(buf[:n]), err)
 ```
 
-### Compatibilité avec le Package net
+Pour les sockets nommés, utilisez `ListenUnix` ou `ListenUnixgram` avec `sock.UnixAddr`. Lors d’un appel à `WriteTo`, `UnixAddr.Net` doit correspondre au type de socket. Linux interprète `@name` comme une adresse abstraite. Sous Darwin et FreeBSD, il s’agit d’un chemin.
 
-Le package fournit une conversion transparente avec les types standard Go `net` :
+## Adresses et descripteurs de fichiers
 
-```go
-// Convertir net.TCPAddr en Sockaddr pour compatibilité
-netAddr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}
-sockaddr := sock.TCPAddrToSockaddr(netAddr)
+`NetSocket` fournit les opérations communes aux sockets. `TCPConn`, `UDPConn` et `UnixConn` ajoutent les comportements propres aux protocoles et la gestion des échéances. `TCPAddr`, `UDPAddr` et `UnixAddr` sont des alias des types correspondants du paquet `net` de Go. La méthode `Accept` de chaque socket d’écoute renvoie un type concret de connexion. Ces sockets d’écoute n’implémentent donc pas `net.Listener`.
 
-// Reconvertir en net.TCPAddr
-tcpAddr := sock.SockaddrToTCPAddr(sockaddr)
+`SockaddrInet4`, `SockaddrInet6` et `SockaddrUnix` conservent l’adresse au format du noyau. `Raw()` renvoie un pointeur et une longueur sans allocation ni copie de l’adresse. Utilisez `TCPAddrToSockaddr` et `SockaddrToTCPAddr` pour passer d’une représentation à l’autre. Si vous indiquez une adresse locale à l’ouverture d’une connexion TCP ou UDP, `LocalAddr()` conserve la valeur demandée. Appelez `sock.GetSockname(conn.FD())` pour connaître l’adresse effectivement attribuée.
 
-// Alias de types pour la compatibilité
-var _ sock.Conn = conn      // Compatible net.Conn
-var _ sock.Addr = addr      // Compatible net.Addr
+`FD()` renvoie un `*iofd.FD` emprunté. Gardez le socket ouvert tant que des opérations utilisent ce descripteur, y compris les appels via `SyscallConn()`. Utilisez `FD().Dup()` pour obtenir un descripteur que vous pouvez fermer séparément. Soumettez la [demande d’acceptation ordinaire avec io_uring](examples/AGENTS.md#uring-handoff) sur le socket d’écoute. Utilisez le nouveau descripteur obtenu en cas de réussite pour les E/S du flux et fermez-le une fois ces opérations terminées.
 
-// Note : Les listeners retournent des types concrets (*TCPConn, *UnixConn) pour
-// des performances sans allocation, pas net.Conn comme requis par net.Listener.
-```
+## Options des sockets et diagnostic
 
-## Support de Plateforme
+| Tâche | API |
+|---|---|
+| TCP et maintien de la connexion | `conn.SetNoDelay(true)`, `conn.SetKeepAlive(true)`, `conn.SetKeepAlivePeriod(30 * time.Second)` |
+| Tampons et comportement à la fermeture | `SetSendBuffer`, `SetRecvBuffer`, `SetLinger` |
+| TCP et interrogation sous Linux | `SetTCPUserTimeout` (ms), `SetTCPNotsentLowat` (octets), `SetBusyPoll` (µs), `GetTCPInfo` |
+| Délestage UDP sous Linux | `SetUDPSegment` pour la segmentation à l’envoi et `SetUDPGRO` pour le regroupement à la réception |
+| Interfaces réseau sous Linux | `Links`, `LinkByName`, `LinkByIndex` |
 
-| Plateforme | Statut |
-|------------|--------|
-| linux/amd64 | Complet |
-| linux/arm64 | Complet |
-| linux/riscv64 | Complet |
-| linux/loong64 | Complet |
-| darwin/arm64 | Partiel |
-| freebsd/amd64 | Cross-compile uniquement |
+Passez le `FD()` du socket aux fonctions de configuration et vérifiez chaque erreur. L’activation de `SO_ZEROCOPY` seule ne modifie pas les écritures ordinaires. L’envoi doit aussi spécifier `MSG_ZEROCOPY`.
+
+## Plateformes prises en charge
+
+| Plateforme | Prise en charge |
+|---|---|
+| `linux/amd64`, `linux/arm64`, `linux/riscv64`, `linux/loong64` | Complète sous Linux 6.18 ou version ultérieure |
+| `darwin/arm64` | Partielle |
+| `freebsd/amd64` | Compilation croisée uniquement |
+
+Sous Linux avec prise en charge de SCTP, utilisez `ListenSCTP4` et `SCTPDialer.Dial4` avec `sock.SCTPAddr`. L’API Linux des sockets IP bruts requiert `-tags rawsock` et `CAP_NET_RAW`. Pour ICMP sur IPv4, `NewICMPSocket4` fournit les méthodes `SendTo` et `RecvFrom` avec des adresses `sock.IPAddr`.
 
 ## Mesures de performance
 

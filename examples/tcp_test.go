@@ -7,6 +7,7 @@
 package sock_test
 
 import (
+	"io"
 	"testing"
 	"time"
 
@@ -14,22 +15,9 @@ import (
 	"code.hybscloud.com/sock"
 )
 
-// TestTCPEchoAdaptive demonstrates a TCP echo server and client using
-// adaptive I/O (deadline-driven retry with sock's built-in adaptive backoff).
-//
-// Contrast with net:
-//
-//	net.Listen / net.Dial:
-//	  - Accept blocks the caller until a connection arrives, close, or deadline
-//	  - Read blocks until data arrives, close, or deadline
-//	  - The runtime network poller manages readiness and deadline wakeups
-//
-//	sock.ListenTCP4 / sock.TCPDialer:
-//	  - Accept returns iox.ErrWouldBlock immediately when no connection pending
-//	  - SetDeadline activates adaptive retry inside sock:
-//	    Strike → Adapt → ErrTimedOut
-//	  - The fd stays at the sock boundary: retry policy stays explicit
-//	  - SO_REUSEADDR, SO_REUSEPORT, SO_ZEROCOPY applied by default
+// TestTCPEchoAdaptive exchanges a fixed-size request. TCP can split the
+// request across reads, so both peers use its byte length to find the end.
+// The listener and each endpoint have separate deadlines.
 func TestTCPEchoAdaptive(t *testing.T) {
 	// 1. Create listener on ephemeral port.
 	// Port 0 → kernel assigns an available port.
@@ -48,10 +36,8 @@ func TestTCPEchoAdaptive(t *testing.T) {
 	}
 	ch := make(chan clientResult, 1)
 	go func() {
-		// TCPDialer with Timeout activates adaptive connect:
-		//   First connect() → EINPROGRESS (non-blocking socket)
-		//   Retry with sock's built-in adaptive backoff → EISCONN when
-		//   handshake completes
+		// A positive timeout lets the dialer finish a pending handshake.
+		// Subsequent reads and writes have their own deadlines.
 		dialer := sock.TCPDialer{Timeout: 3 * time.Second}
 		client, err := dialer.Dial4(nil, srvAddr)
 		if err != nil {
@@ -96,7 +82,7 @@ func TestTCPEchoAdaptive(t *testing.T) {
 		t.Fatalf("echoFixed: %v", err)
 	}
 
-	// 6. Verify client received the echo.
+	// 5. Verify client received the echo.
 	result := <-ch
 	if result.err != nil {
 		t.Fatalf("Client: %v", result.err)
@@ -106,18 +92,9 @@ func TestTCPEchoAdaptive(t *testing.T) {
 	}
 }
 
-// TestTCPNonBlockingSemantics demonstrates pure non-blocking mode.
-//
-// Without deadlines, every operation returns immediately:
-//   - Accept → (nil, iox.ErrWouldBlock) when no pending connection
-//   - Read → (0, iox.ErrWouldBlock) when no data available
-//   - Write → (0, iox.ErrWouldBlock) when send buffer full
-//
-// A readiness loop retries Accept and Read when the descriptor is readable,
-// and Write when it is writable. The historical sox event loop used io_uring.
-//
-// In contrast, net.TCPListener.Accept() blocks the caller until a connection
-// arrives, the listener closes, or a deadline/error path breaks the wait.
+// TestTCPNonBlockingSemantics observes an empty accept queue and an idle
+// stream before giving sock a deadline for the next read. A readiness loop
+// can instead wait for readability and retry Accept or Read itself.
 func TestTCPNonBlockingSemantics(t *testing.T) {
 	ln, err := sock.ListenTCP4(&sock.TCPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {
@@ -127,7 +104,7 @@ func TestTCPNonBlockingSemantics(t *testing.T) {
 
 	// No deadline set → pure non-blocking Accept.
 	_, err = ln.Accept()
-	if err != iox.ErrWouldBlock {
+	if !iox.IsWouldBlock(err) {
 		t.Fatalf("Accept without deadline: got %v, want iox.ErrWouldBlock", err)
 	}
 
@@ -159,9 +136,9 @@ func TestTCPNonBlockingSemantics(t *testing.T) {
 
 	// Read without deadline: returns ErrWouldBlock (no data yet).
 	var buf [64]byte
-	_, err = conn.Read(buf[:])
-	if err != iox.ErrWouldBlock {
-		t.Fatalf("Read without data: got %v, want iox.ErrWouldBlock", err)
+	n, err := conn.Read(buf[:])
+	if n != 0 || !iox.IsWouldBlock(err) {
+		t.Fatalf("idle read: got (%d, %v), want (0, iox.ErrWouldBlock)", n, err)
 	}
 
 	// Now send data and read again with deadline.
@@ -176,23 +153,27 @@ func TestTCPNonBlockingSemantics(t *testing.T) {
 		t.Fatalf("Read with data: %v", err)
 	}
 	if got != msg {
-		t.Errorf("Read: got %q, want %q", got, msg)
+		t.Fatalf("Read: got %q, want %q", got, msg)
+	}
+
+	// Once the peer finishes sending and the queue drains, a zero count
+	// means EOF on TCPConn. The underlying socket exposes the kernel result.
+	if err := client.Shutdown(sock.SHUT_WR); err != nil {
+		t.Fatal(err)
+	}
+	n, err = conn.Read(buf[:])
+	if n != 0 || err != io.EOF {
+		t.Fatalf("drained stream: got (%d, %v), want (0, io.EOF)", n, err)
+	}
+	n, err = conn.NetSocket.Read(buf[:])
+	if n != 0 || err != nil {
+		t.Fatalf("raw stream: got (%d, %v), want (0, nil)", n, err)
 	}
 }
 
-// TestTCPStreamCopy demonstrates using iox.CopyPolicy with sock connections.
-//
-// iox.CopyPolicy is the non-blocking-aware replacement for io.Copy when the
-// caller wants policy-driven retry:
-//   - Handles iox.ErrWouldBlock via SemanticPolicy (return or retry)
-//   - Uses 32 KB stack buffer by default (no heap allocation)
-//   - Supports seeker rollback on partial writes
-//   - Returns immediately on (0, nil) to avoid event-loop spinning
-//
-// With net connections, io.Copy works because Read blocks until data.
-// With sock connections (no deadline), Read returns ErrWouldBlock,
-// which io.Copy would treat as a terminal error.
-// iox.CopyPolicy handles this correctly via policy.
+// TestTCPStreamCopy uses EOF as the request boundary. The client shuts down
+// only its write side, so the server can finish reading and send the reply.
+// Both peers would wait for each other if both kept their write sides open.
 func TestTCPStreamCopy(t *testing.T) {
 	ln, err := sock.ListenTCP4(&sock.TCPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {
@@ -234,7 +215,7 @@ func TestTCPStreamCopy(t *testing.T) {
 			done <- clientResult{err: err}
 			return
 		}
-		done <- clientResult{echo: string(echo)}
+		done <- clientResult{echo: echo}
 	}()
 
 	ln.SetDeadline(time.Now().Add(5 * time.Second))
@@ -253,6 +234,10 @@ func TestTCPStreamCopy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("echoToEOF: %v (written %d)", err, written)
 	}
+	if written != int64(len(payload)) {
+		t.Fatalf("echoed %d bytes, want %d", written, len(payload))
+	}
+	// Give the client's copy the same end-of-stream signal.
 	if err := conn.Shutdown(sock.SHUT_WR); err != nil {
 		t.Fatalf("Shutdown: %v", err)
 	}

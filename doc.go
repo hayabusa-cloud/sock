@@ -2,105 +2,43 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package sock provides zero-allocation socket types and address machinery for Unix systems in Go.
+// Package sock provides nonblocking TCP, UDP, and Unix domain sockets
+// with direct access to their file descriptors. Linux also supports SCTP
+// and, with the rawsock build tag and CAP_NET_RAW, raw IP sockets.
 //
-// The package uses direct syscalls via the zcall assembly package. All sockets
-// are created with SOCK_NONBLOCK and SOCK_CLOEXEC flags.
+// # Readiness and deadlines
 //
-// # Overview
+// By default, Read, Write, and Accept return [iox.ErrWouldBlock]
+// when the socket is not ready. Retry when it becomes readable or writable.
+// A connection deadline lets the call retry with backoff. If it still
+// would block when the deadline is checked, it returns [ErrTimedOut].
+// A listener uses the deadline in effect when Accept starts.
 //
-// sock provides zero-allocation sockaddr encoding, non-blocking socket
-// operations, socket option control, and [iofd.FD] access for integration with
-// async I/O runtimes.
+// [DialTCP] and [DialSCTP] can return a connection and a nil error while
+// the handshake is pending. In that case, [TCPDialer] and [SCTPDialer]
+// with zero Timeout close the socket and return nil and [ErrInProgress].
+// Set a positive Timeout on the dialer to wait for the handshake.
 //
-// # Adaptive I/O Model
+// # Streams and datagrams
 //
-// All I/O operations follow the Three-Tier Progress Model (Strike-Spin-Adapt):
+// Account for the count before handling the error. A short stream write
+// leaves only the unwritten suffix to send. With a nonempty buffer,
+// [TCPConn.Read] returns [io.EOF] after the last byte from a peer that has
+// finished sending. At that point [NetSocket.Read] returns zero and nil.
 //
-//  1. Strike: System call — direct kernel hit via zcall.
-//  2. Spin:   Hardware yield — local atomic synchronization (spin.Pause).
-//  3. Adapt:  Software backoff — external I/O readiness (progressive sleep).
+// [UDPConn.Read] consumes one datagram on success, even with an empty buffer.
+// Bytes that do not fit are discarded. With a nonempty buffer, zero and nil
+// means an empty datagram arrived. Use [UDPConn.ReadFrom] for the sender's
+// address and [UDPConn.WriteTo] to reply.
 //
-// sock implements Strike and Adapt. Spin is not used here because sock
-// operations wait on the kernel or a network peer, not on local atomics.
+// # Addresses and descriptors
 //
-// By default, operations are non-blocking:
+// [TCPAddr], [UDPAddr], and [UnixAddr] are aliases for the corresponding
+// net types. [Sockaddr] exposes the underlying kernel address directly.
+// Listener Accept methods return concrete connections.
 //
-//	conn, _ := sock.DialTCP4(nil, raddr)
-//	n, err := conn.Read(buf)
-//	if err == iox.ErrWouldBlock {
-//	    // Kernel not ready, try again later (no blocking)
-//	}
-//
-// When a deadline is set, operations retry with progressive backoff:
-//
-//	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-//	n, err := conn.Read(buf)  // Retries until data or timeout
-//	if err == sock.ErrTimedOut {
-//	    // Deadline exceeded
-//	}
-//
-// Each Accept call uses the listener deadline in effect when the call begins.
-//
-// # Error Semantics
-//
-// Errors follow a layered semantic model:
-//
-//   - [iox.ErrWouldBlock] means further progress requires readiness. Process any
-//     bytes already transferred before waiting to retry the remaining work.
-//   - [iox.ErrMore] means the operation remains active. Continue observing it
-//     even when the byte count is zero. Helpers above sock can return this signal.
-//   - [ErrTimedOut]: Deadline exceeded during adaptive retry.
-//   - [ErrInProgress]: Connection attempt started but handshake incomplete.
-//     For non-blocking dial, this is expected behavior.
-//   - Other errors: Actual failures (connection refused, reset, etc.)
-//
-// As a rule, counts/results carry progress while semantic errors carry control.
-// Use [iox.Classify], [iox.IsSemantic], [iox.IsNonFailure], and
-// [iox.IsProgress] when reasoning across package boundaries.
-//
-// # Architecture
-//
-// The [Sockaddr] interface is the foundation of zero-allocation address handling:
-//
-//	type Sockaddr interface {
-//	    Raw() (unsafe.Pointer, uint32)  // Direct kernel format
-//	    Family() uint16                  // AF_INET, AF_INET6, AF_UNIX
-//	}
-//
-// Address types ([SockaddrInet4], [SockaddrInet6], [SockaddrUnix]) embed raw kernel
-// structures and return pointers directly—no marshaling, no allocation.
-//
-// # Socket Types
-//
-//   - [TCPSocket], [TCPConn], [TCPListener] for TCP streams
-//   - [UDPSocket], [UDPConn] for UDP datagrams
-//   - [SCTPSocket], [SCTPConn], [SCTPListener] for SCTP (Linux only)
-//   - [UnixSocket], [UnixConn], [UnixListener] for Unix domain sockets
-//   - [RawSocket], [RawConn] for raw IP (requires -tags rawsock and CAP_NET_RAW)
-//   - [Link], [Links], [LinkByName], [LinkByIndex] for Linux network link queries
-//
-// [NetSocket.FD] returns the socket's borrowed [iofd.FD] for io_uring and
-// other async I/O. Keep the socket open until operations using the descriptor
-// have finished. This includes Control, Read, and Write calls on a handle
-// returned by SyscallConn. A concurrent [NetSocket.Close] can invalidate the
-// descriptor during a callback. Use [iofd.FD.Dup] for an independently owned
-// descriptor.
-//
-// # Compatibility
-//
-// Address conversion functions bridge with the standard net package:
-//
-//   - [TCPAddrToSockaddr], [SockaddrToTCPAddr]
-//   - [UDPAddrToSockaddr], [SockaddrToUDPAddr]
-//   - [UnixAddrToSockaddr], [SockaddrToUnixAddr]
-//
-// Type aliases ([Conn], [Addr], [Listener]) provide net.Conn, net.Addr, and
-// net.Listener interface compatibility.
-//
-// # Platforms
-//
-//   - linux/amd64, linux/arm64, linux/riscv64, linux/loong64: Full support
-//   - darwin/arm64: Partial
-//   - freebsd/amd64: Cross-compile only
+// [NetSocket.FD] returns a borrowed [iofd.FD]. Keep the socket open until
+// all operations using it have finished, including calls on a handle from
+// [TCPConn.SyscallConn]. Use [iofd.FD.Dup] for a descriptor you can close
+// independently.
 package sock
