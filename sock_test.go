@@ -2841,100 +2841,30 @@ func TestSctpAddrToSockaddr6(t *testing.T) {
 
 // Deadline state tests
 
-func TestDeadlineState_ReadWriteDeadlines(t *testing.T) {
+func TestDeadlineStateDirections(t *testing.T) {
 	var ds deadlineState
-
-	// Initially no deadlines
-	if !ds.readDeadline().IsZero() {
-		t.Error("Expected zero read deadline initially")
-	}
-	if !ds.writeDeadline().IsZero() {
-		t.Error("Expected zero write deadline initially")
-	}
-	if ds.hasReadDeadline() {
-		t.Error("Expected hasReadDeadline to be false initially")
-	}
-	if ds.hasWriteDeadline() {
-		t.Error("Expected hasWriteDeadline to be false initially")
+	check := func(read, write int64) {
+		t.Helper()
+		if r, w := ds.read.Load(), ds.write.Load(); r != read || w != write {
+			t.Fatalf("deadlines = (%d, %d), want (%d, %d)", r, w, read, write)
+		}
 	}
 
-	// Set read deadline
-	readTime := time.Now().Add(1 * time.Hour)
-	ds.setReadDeadline(readTime)
-	if !ds.hasReadDeadline() {
-		t.Error("Expected hasReadDeadline to be true after setting")
-	}
-	got := ds.readDeadline()
-	if got.UnixNano() != readTime.UnixNano() {
-		t.Errorf("Read deadline mismatch: got %v, want %v", got, readTime)
-	}
-
-	// Set write deadline
-	writeTime := time.Now().Add(2 * time.Hour)
-	ds.setWriteDeadline(writeTime)
-	if !ds.hasWriteDeadline() {
-		t.Error("Expected hasWriteDeadline to be true after setting")
-	}
-	got = ds.writeDeadline()
-	if got.UnixNano() != writeTime.UnixNano() {
-		t.Errorf("Write deadline mismatch: got %v, want %v", got, writeTime)
-	}
-
-	// Clear read deadline
-	ds.setReadDeadline(time.Time{})
-	if ds.hasReadDeadline() {
-		t.Error("Expected hasReadDeadline to be false after clearing")
-	}
-
-	// Clear write deadline
+	a := time.Now().Add(time.Hour)
+	b := a.Add(time.Hour)
+	check(0, 0)
+	ds.setDeadline(a)
+	check(a.UnixNano(), a.UnixNano())
+	ds.setReadDeadline(b)
+	check(b.UnixNano(), a.UnixNano())
 	ds.setWriteDeadline(time.Time{})
-	if ds.hasWriteDeadline() {
-		t.Error("Expected hasWriteDeadline to be false after clearing")
-	}
-}
-
-func TestDeadlineState_WriteExpired(t *testing.T) {
-	var ds deadlineState
-
-	// No deadline = not expired
-	if ds.writeExpired() {
-		t.Error("Expected writeExpired to be false with no deadline")
-	}
-
-	// Future deadline = not expired
-	ds.setWriteDeadline(time.Now().Add(1 * time.Hour))
-	if ds.writeExpired() {
-		t.Error("Expected writeExpired to be false with future deadline")
-	}
-
-	// Past deadline = expired
-	ds.setWriteDeadline(time.Now().Add(-1 * time.Second))
-	if !ds.writeExpired() {
-		t.Error("Expected writeExpired to be true with past deadline")
-	}
-}
-
-func TestDeadlineState_SetBothDeadlines(t *testing.T) {
-	var ds deadlineState
-	deadline := time.Now().Add(1 * time.Hour)
-
-	ds.setDeadline(deadline)
-
-	if !ds.hasReadDeadline() {
-		t.Error("Expected hasReadDeadline to be true")
-	}
-	if !ds.hasWriteDeadline() {
-		t.Error("Expected hasWriteDeadline to be true")
-	}
-
-	gotRead := ds.readDeadline()
-	gotWrite := ds.writeDeadline()
-	if gotRead.UnixNano() != deadline.UnixNano() {
-		t.Errorf("Read deadline mismatch")
-	}
-	if gotWrite.UnixNano() != deadline.UnixNano() {
-		t.Errorf("Write deadline mismatch")
-	}
+	check(b.UnixNano(), 0)
+	ds.setWriteDeadline(b)
+	check(b.UnixNano(), b.UnixNano())
+	ds.setReadDeadline(time.Time{})
+	check(0, b.UnixNano())
+	ds.setDeadline(time.Time{})
+	check(0, 0)
 }
 
 // AdaptiveWrite with deadline that succeeds

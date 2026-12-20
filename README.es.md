@@ -95,7 +95,9 @@ fmt.Println(n, received.String(), err)
 
 El primer tiempo de espera limita el establecimiento de la conexión TCP. El ejemplo fija después el mismo instante límite para la aceptación, la escritura y la lectura. `Accept` usa el plazo vigente al inicio de la llamada. Cada conexión aceptada tiene sus propios plazos.
 
-Si el fin del flujo (EOF) marca el final de la solicitud, llama a `Shutdown(sock.SHUT_WR)` al terminar de enviar. El otro extremo puede leer hasta EOF con `iox.CopyPolicy` y aún enviar una respuesta. Una vez agotados los datos de entrada, una lectura con un búfer de longitud positiva devuelve `(0, io.EOF)` en `TCPConn` y `(0, nil)` en el `NetSocket` subyacente o en `FD()`. [Ejemplos de TCP](examples/tcp_test.go)
+Si el fin del flujo (EOF) marca el final de la solicitud, llama a `Shutdown(sock.SHUT_WR)` al terminar de enviar. El otro extremo puede leer hasta EOF con `iox.CopyPolicy` y aún enviar una respuesta.
+
+Usa un búfer de longitud positiva para detectar EOF. Cuando el otro extremo ha terminado de enviar y ya has leído todos los datos, `TCPConn.Read` devuelve `(0, io.EOF)`. Tanto el `NetSocket` subyacente como `FD()` devuelven `(0, nil)`. Con un búfer de longitud cero, `TCPConn.Read` siempre devuelve `(0, nil)` y deja intactos los bytes en cola. [Ejemplos de TCP](examples/tcp_test.go)
 
 ### Conexiones pendientes
 
@@ -111,7 +113,7 @@ Si el fin del flujo (EOF) marca el final de la solicitud, llama a `Shutdown(sock
 Sin un plazo, `Read`, `Write` y `Accept` devuelven `iox.ErrWouldBlock` si el socket aún no está listo. Ten en cuenta el progreso antes de decidir si conviene esperar. Si al escribir `"ping"` el flujo acepta `"pi"`, solo queda por enviar `"ng"`. Continúa de inmediato si el error es `nil`. Si recibes `iox.ErrWouldBlock`, espera a que el socket admita la escritura.
 
 - **Bucle de eventos.** Reintenta la lectura o la aceptación cuando el socket esté listo para leer y la escritura cuando esté listo para escribir. Si usas sondeo, llama a `iox.Backoff.Wait` cuando no puedas avanzar y a `Reset` al reanudar la actividad. El [bucle de aceptación](examples/event_loop_test.go) asigna cada conexión a un manejador y espera a que terminen todos al cerrarse.
-- **Plazos.** `SetReadDeadline` y `SetWriteDeadline` habilitan los reintentos en una dirección. `SetDeadline` fija el plazo en ambas direcciones de una conexión. Si la operación aún se bloquearía al comprobar que ha vencido el plazo, la llamada devuelve `sock.ErrTimedOut`. Para eliminar el plazo, pasa `time.Time{}`.
+- **Plazos.** `SetReadDeadline` y `SetWriteDeadline` habilitan los reintentos en una dirección. `SetDeadline` fija el plazo en ambas direcciones de una conexión. Cada vez que una operación se bloquearía, la conexión comprueba el plazo vigente. Si ha vencido, la llamada devuelve `sock.ErrTimedOut`. Si lo eliminas con `time.Time{}`, el siguiente intento que se bloquearía devuelve `iox.ErrWouldBlock`.
 
 En el modelo Strike–Spin–Adapt, `sock` empieza con una llamada al sistema no bloqueante a través de `zcall` (Strike). Como la disponibilidad depende del kernel o del otro extremo, los reintentos con plazo dejan pausas progresivas entre llamadas (Adapt). El nivel Spin se reserva para la contención local.
 

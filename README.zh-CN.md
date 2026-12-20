@@ -95,7 +95,9 @@ fmt.Println(n, received.String(), err)
 
 拨号超时用于握手。随后，示例为接受连接、写入和读取设置同一个绝对截止时间。`Accept` 使用调用开始时的截止时间。每个新接受的连接都有独立的截止时间设置。
 
-如果用 EOF 标记请求结束，发送完毕后调用 `Shutdown(sock.SHUT_WR)`。对端可以用 `iox.CopyPolicy` 读到 EOF，之后仍可发回响应。当对端已结束发送且所有数据都已读完时，用非空缓冲区读取 `TCPConn` 会得到 `(0, io.EOF)`，读取底层的 `NetSocket` 或 `FD()` 则会得到 `(0, nil)`。[TCP 示例](examples/tcp_test.go)
+如果用 EOF 标记请求结束，发送完毕后调用 `Shutdown(sock.SHUT_WR)`。对端可以用 `iox.CopyPolicy` 读到 EOF，之后仍可发回响应。
+
+请用非空缓冲区检测 EOF。对端结束发送且所有数据都已读完后，`TCPConn.Read` 返回 `(0, io.EOF)`，底层的 `NetSocket` 和 `FD()` 则返回 `(0, nil)`。如果缓冲区长度为零，`TCPConn.Read` 始终返回 `(0, nil)`，队列中的数据会保留到下次读取。[TCP 示例](examples/tcp_test.go)
 
 ### 连接尚在建立时
 
@@ -111,7 +113,7 @@ fmt.Println(n, received.String(), err)
 未设置截止时间时，如果套接字尚未就绪，`Read`、`Write` 和 `Accept` 会返回 `iox.ErrWouldBlock`。先处理已完成的部分，再决定是否等待。假如写入 `"ping"` 时，字节流只接受了 `"pi"`，下次只需发送 `"ng"`。错误值为 `nil` 时可立即继续，收到 `iox.ErrWouldBlock` 时则要等套接字可写。
 
 - **事件循环。** 套接字可读时重试读取或接受连接，可写时重试写入。采用轮询时，遇到阻塞就调用 `iox.Backoff.Wait`，有进展后调用 `Reset`。[接受连接的循环](examples/event_loop_test.go)将每个连接交给一个处理程序，并在关闭时等待所有处理程序结束。
-- **截止时间。** `SetReadDeadline` 和 `SetWriteDeadline` 分别为一个方向启用重试。连接的 `SetDeadline` 同时设置两个方向。若检查时已过截止时间且操作仍会阻塞，调用返回 `sock.ErrTimedOut`。传入 `time.Time{}` 可清除截止时间。
+- **截止时间。** `SetReadDeadline` 和 `SetWriteDeadline` 分别为读写启用重试。连接的 `SetDeadline` 同时设置两个方向。每次操作将要阻塞时，连接都会检查当前的截止时间。若已到期，调用返回 `sock.ErrTimedOut`。传入 `time.Time{}` 清除截止时间后，下次操作将要阻塞时，调用会返回 `iox.ErrWouldBlock`。
 
 在 Strike–Spin–Adapt 模型中，`sock` 先通过 `zcall` 发起一次非阻塞系统调用（Strike）。套接字是否就绪取决于内核或对端，因此设置截止时间后，重试之间会按退避策略休眠（Adapt）。Spin 层用于处理本地竞争。
 

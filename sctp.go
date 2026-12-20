@@ -167,14 +167,15 @@ func (c *SCTPConn) SetWriteDeadline(t time.Time) error {
 // Read reads data from the connection with adaptive I/O.
 // If no deadline is set, returns immediately with iox.ErrWouldBlock if not ready.
 // If a deadline is set, retries with backoff until success or deadline exceeded.
-// For stream-mode sockets, returns io.EOF on connection close.
+// On a stream, an empty p returns (0, nil). A nonempty p lets Read
+// report io.EOF after the peer finishes sending and its data is drained.
 // For seqpacket-mode sockets, (0, nil) indicates an empty message.
 func (c *SCTPConn) Read(p []byte) (int, error) {
 	n, err := adaptiveRead(func() (int, error) {
 		return c.fd.Read(p)
 	}, &c.deadline)
-	if n == 0 && err == nil && c.Protocol() == UnderlyingProtocolStream {
-		return 0, io.EOF // Connection closed
+	if n == 0 && err == nil && len(p) != 0 && c.Protocol() == UnderlyingProtocolStream {
+		return 0, io.EOF
 	}
 	return n, err
 }
@@ -211,11 +212,7 @@ type SCTPListener struct {
 // SetDeadline sets the deadline for Accept operations.
 // A zero value disables the deadline (pure non-blocking mode).
 func (l *SCTPListener) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		l.deadline.Store(0)
-	} else {
-		l.deadline.Store(t.UnixNano())
-	}
+	l.deadline.Store(deadlineNanos(t))
 	return nil
 }
 

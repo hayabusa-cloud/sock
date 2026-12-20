@@ -231,51 +231,23 @@ func TestSockaddrUnix_Path(t *testing.T) {
 	}
 }
 
-func TestReadExpired_NoDeadline(t *testing.T) {
-	var ds deadlineState
-	// No deadline set - should not be expired
-	if ds.readExpired() {
-		t.Error("expected not expired when no deadline set")
-	}
-}
-
-func TestWriteExpired_NoDeadline(t *testing.T) {
-	var ds deadlineState
-	// No deadline set - should not be expired
-	if ds.writeExpired() {
-		t.Error("expected not expired when no deadline set")
-	}
-}
-
-func TestReadExpired_FutureDeadline(t *testing.T) {
-	var ds deadlineState
-	ds.setReadDeadline(time.Now().Add(time.Hour))
-	if ds.readExpired() {
-		t.Error("expected not expired with future deadline")
-	}
-}
-
-func TestWriteExpired_FutureDeadline(t *testing.T) {
-	var ds deadlineState
-	ds.setWriteDeadline(time.Now().Add(time.Hour))
-	if ds.writeExpired() {
-		t.Error("expected not expired with future deadline")
-	}
-}
-
-func TestReadExpired_PastDeadline(t *testing.T) {
-	var ds deadlineState
-	ds.setReadDeadline(time.Now().Add(-time.Second))
-	if !ds.readExpired() {
-		t.Error("expected expired with past deadline")
-	}
-}
-
-func TestWriteExpired_PastDeadline(t *testing.T) {
-	var ds deadlineState
-	ds.setWriteDeadline(time.Now().Add(-time.Second))
-	if !ds.writeExpired() {
-		t.Error("expected expired with past deadline")
+func TestRetryDeadline(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name string
+		at   time.Time
+		want error
+	}{
+		{"unset", time.Time{}, iox.ErrWouldBlock},
+		{"before epoch", time.Unix(-1, 0), ErrTimedOut},
+		{"epoch", time.Unix(0, 0), ErrTimedOut},
+		{"expired", now.Add(-time.Second), ErrTimedOut},
+		{"future", now.Add(time.Hour), nil},
+		{"distant future", time.Date(2500, 1, 1, 0, 0, 0, 0, time.UTC), nil},
+	} {
+		if got := retryDeadline(deadlineNanos(tc.at)); got != tc.want {
+			t.Errorf("%s: retryDeadline = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

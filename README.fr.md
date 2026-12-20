@@ -95,7 +95,9 @@ fmt.Println(n, received.String(), err)
 
 Le délai de connexion couvre la négociation initiale. L’exemple fixe ensuite la même échéance absolue pour l’acceptation, l’écriture et la lecture. `Accept` utilise l’échéance en vigueur au début de l’appel. Chaque connexion acceptée a ses propres échéances.
 
-Si la fin du flux (EOF) marque la fin de la requête, appelez `Shutdown(sock.SHUT_WR)` après l’envoi. Le correspondant peut lire jusqu’à EOF avec `iox.CopyPolicy` puis envoyer sa réponse. Lorsque l’émetteur a fini d’envoyer et que toutes les données ont été lues, une lecture avec un tampon de taille non nulle renvoie `(0, io.EOF)` sur `TCPConn` et `(0, nil)` sur le `NetSocket` sous-jacent ou sur `FD()`. [Exemples TCP](examples/tcp_test.go)
+Si la fin du flux (EOF) marque la fin de la requête, appelez `Shutdown(sock.SHUT_WR)` après l’envoi. Le correspondant peut lire jusqu’à EOF avec `iox.CopyPolicy` puis envoyer sa réponse.
+
+Utilisez un tampon de taille non nulle pour détecter EOF. Lorsque le correspondant a fini d’envoyer et que vous avez lu toutes les données, `TCPConn.Read` renvoie `(0, io.EOF)`. Le `NetSocket` sous-jacent et `FD()` renvoient `(0, nil)`. Avec un tampon de taille nulle, `TCPConn.Read` renvoie toujours `(0, nil)` et laisse les octets en attente dans la file. [Exemples TCP](examples/tcp_test.go)
 
 ### Connexions en cours d’établissement
 
@@ -111,7 +113,7 @@ Si la fin du flux (EOF) marque la fin de la requête, appelez `Shutdown(sock.SHU
 Sans échéance, `Read`, `Write` et `Accept` renvoient `iox.ErrWouldBlock` si le socket n’est pas prêt. Tenez compte du travail accompli avant de décider s’il faut attendre. Si le flux accepte `"pi"` lors de l’écriture de `"ping"`, il reste à envoyer `"ng"`. Continuez immédiatement si l’erreur vaut `nil`. Sur `iox.ErrWouldBlock`, attendez que le socket soit prêt pour l’écriture.
 
 - **Boucle d’événements.** Réessayez la lecture ou l’acceptation lorsque le socket est prêt en lecture, et l’écriture lorsqu’il est prêt en écriture. Si vous procédez par interrogation, appelez `iox.Backoff.Wait` quand l’opération ne peut plus avancer et `Reset` dès qu’elle progresse. La [boucle d’acceptation](examples/event_loop_test.go) confie chaque connexion à un gestionnaire et attend que tous aient terminé avant de s’arrêter.
-- **Échéance.** `SetReadDeadline` et `SetWriteDeadline` activent les nouvelles tentatives dans un seul sens. `SetDeadline` fixe les deux échéances d’une connexion. Si l’opération bloquerait encore au moment où l’appel constate que l’échéance est passée, il renvoie `sock.ErrTimedOut`. Passez `time.Time{}` pour supprimer une échéance.
+- **Échéance.** `SetReadDeadline` et `SetWriteDeadline` activent les nouvelles tentatives dans un seul sens. `SetDeadline` fixe les deux échéances d’une connexion. Chaque fois qu’une opération risque de bloquer, la connexion vérifie l’échéance en vigueur. Si elle est dépassée, l’appel renvoie `sock.ErrTimedOut`. Si vous la supprimez avec `time.Time{}`, la prochaine tentative qui devrait bloquer renvoie `iox.ErrWouldBlock`.
 
 Dans le modèle Strike–Spin–Adapt, `sock` commence par un appel système non bloquant via `zcall` (Strike). La disponibilité dépend du noyau ou du correspondant. Avec une échéance, `sock` espace donc les tentatives par des pauses progressives (Adapt). Le niveau Spin concerne la contention locale.
 

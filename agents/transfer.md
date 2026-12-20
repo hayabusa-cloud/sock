@@ -10,6 +10,8 @@ Use the operation to interpret `n`, then use `err` to decide what happens next. 
 
 ## Streams
 
+Use a nonempty buffer to detect EOF. On a stream, `Read(nil)` returns `(0, nil)` without consuming data or testing whether the peer has finished sending.
+
 If `Write` accepts three bytes of `"hello"`, retain `"lo"`. Continue on `nil` and wait for writability on `iox.ErrWouldBlock`. A peer can combine or split those bytes across reads.
 
 Choose the end of a [stream copy](../examples/stream_helpers_test.go) from the protocol. `iox.CopyNPolicy` succeeds once the destination accepts the requested count. `iox.CopyPolicy` can read to EOF. Use `Shutdown(sock.SHUT_WR)` to signal the end of a request while keeping the reply path open. Bound any staging buffer for untrusted input.

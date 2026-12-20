@@ -95,7 +95,9 @@ fmt.Println(n, received.String(), err)
 
 The dial timeout covers the handshake. This example then sets the same absolute deadline for the accept, write and read. `Accept` uses the deadline in effect when it starts. Each accepted connection has its own deadline settings.
 
-For a request that ends at EOF, call `Shutdown(sock.SHUT_WR)` after sending. The peer can read to EOF with `iox.CopyPolicy` and still send a reply. Once the input is drained, a read into a nonempty buffer returns `(0, io.EOF)` on `TCPConn` and `(0, nil)` on the underlying `NetSocket` or `FD()`. [TCP examples](examples/tcp_test.go)
+If your protocol uses EOF to mark the end of a request, call `Shutdown(sock.SHUT_WR)` after sending. The peer can read to EOF with `iox.CopyPolicy` and still send a reply.
+
+Use a nonempty buffer to detect EOF. Once the peer finishes sending and you drain the stream, `TCPConn.Read` returns `(0, io.EOF)`. The underlying `NetSocket` and `FD()` return `(0, nil)`. With an empty buffer, `TCPConn.Read` always returns `(0, nil)` and leaves queued bytes untouched. [TCP examples](examples/tcp_test.go)
 
 ### Pending connections
 
@@ -111,7 +113,7 @@ For a request that ends at EOF, call `Shutdown(sock.SHUT_WR)` after sending. The
 Without a deadline, `Read`, `Write` and `Accept` return `iox.ErrWouldBlock` when the socket is not ready. Account for any progress before deciding whether to wait. If a stream accepts `"pi"` from `"ping"`, send only `"ng"` next. Continue immediately on `nil` or wait for writability on `iox.ErrWouldBlock`.
 
 - **Event loop.** Retry a read or accept on readability and a write on writability. If you poll, use `iox.Backoff.Wait` after a stall and `Reset` after progress. The [accept loop](examples/event_loop_test.go) assigns each connection to a handler and waits for the handlers at shutdown.
-- **Deadline.** `SetReadDeadline` and `SetWriteDeadline` enable retries in one direction. `SetDeadline` sets both on a connection. A call that still would block when it checks an expired deadline returns `sock.ErrTimedOut`. Clear a deadline with `time.Time{}`.
+- **Deadline.** `SetReadDeadline` and `SetWriteDeadline` enable retries in one direction. `SetDeadline` sets both on a connection. If an attempt would block, the connection checks the current deadline. An expired deadline yields `sock.ErrTimedOut`. Clearing it with `time.Time{}` restores `iox.ErrWouldBlock` on the next attempt that would block.
 
 In the Strike–Spin–Adapt model, `sock` starts with a nonblocking system call through `zcall` (Strike). Socket readiness depends on the kernel or a peer, so deadline retries sleep with backoff (Adapt). The Spin tier serves local contention.
 
