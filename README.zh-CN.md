@@ -204,6 +204,8 @@ fmt.Println(string(buf[:n]), err)
 
 将套接字的 `FD()` 传给选项函数并逐一检查错误。单独启用 `SO_ZEROCOPY` 不会改变普通写入的行为。发送时还需指定 `MSG_ZEROCOPY`。
 
+需要反复查询 TCP 连接状态时，可通过 `GetTCPInfoInto` 复用同一个 `TCPInfo`。解码 `ECNBits` 时，Linux 6.18 和 6.19 的格式使用 `SplitAccECN`，Linux 7.0 引入的格式使用 `PackedECN`。
+
 ## 平台支持
 
 | 平台 | 支持范围 |

@@ -204,6 +204,8 @@ For named sockets, use `ListenUnix` or `ListenUnixgram` with `sock.UnixAddr`. Ma
 
 Pass the socket's `FD()` to the option functions and check each error. Enabling `SO_ZEROCOPY` alone leaves ordinary writes unchanged. A send must also request `MSG_ZEROCOPY`.
 
+For repeated TCP diagnostics, reuse a `TCPInfo` with `GetTCPInfoInto`. To decode `ECNBits`, use `SplitAccECN` for the Linux 6.18 and 6.19 layout or `PackedECN` for the layout introduced in Linux 7.0.
+
 ## Platform support
 
 | Platform | Support |

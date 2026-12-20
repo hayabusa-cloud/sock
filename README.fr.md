@@ -204,6 +204,8 @@ Pour les sockets nommés, utilisez `ListenUnix` ou `ListenUnixgram` avec `sock.U
 
 Passez le `FD()` du socket aux fonctions de configuration et vérifiez chaque erreur. L’activation de `SO_ZEROCOPY` seule ne modifie pas les écritures ordinaires. L’envoi doit aussi spécifier `MSG_ZEROCOPY`.
 
+Pour suivre l’état d’une connexion TCP, réutilisez une structure `TCPInfo` avec `GetTCPInfoInto`. Pour décoder `ECNBits`, utilisez `SplitAccECN` pour le format de Linux 6.18 et 6.19 ou `PackedECN` pour le format introduit dans Linux 7.0.
+
 ## Plateformes prises en charge
 
 | Plateforme | Prise en charge |

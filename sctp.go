@@ -6,9 +6,7 @@
 
 // SCTP (Stream Control Transmission Protocol) socket implementation.
 //
-// Platform: Linux-only. This file is constrained by //go:build linux.
-// SCTP requires the Linux kernel SCTP module to be loaded (modprobe sctp).
-// Darwin and FreeBSD do not have native kernel SCTP support.
+// This implementation requires Linux with SCTP built in or loaded as a module.
 //
 // SCTP provides reliable, message-oriented transport with features including:
 //   - Multi-streaming: Multiple independent streams within a single association
