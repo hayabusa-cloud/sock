@@ -52,7 +52,9 @@ n, err = receiver.Read(buf[:])
 fmt.Println(n, err)
 ```
 
-The [example](example_linux_test.go) prints `0 true` followed by `0 <nil>`. With `DialUDP4`, the peer is fixed for `Read` and `Write`. To serve several peers, use `ReadFrom` and pass the sender's address to `WriteTo`. Allocate room for the largest datagram you need. A short buffer discards the remaining bytes, and even a zero-length buffer consumes a queued datagram. [UDP echo examples](examples/udp_test.go)
+The [example](example_linux_test.go) prints `0 true` followed by `0 <nil>`. `DialUDP4` sets the peer for `Read` and `Write`. To serve several peers, pass the sender's address from `ReadFrom` to `WriteTo`. [UDP echo examples](examples/udp_test.go)
+
+By default, each successful read consumes one datagram, even with an empty buffer. Make room for the largest datagram you expect. Any bytes that do not fit are discarded.
 
 ## TCP streams
 
@@ -161,6 +163,8 @@ for len(in) > 0 {
 ```
 
 The example prints `4 0` and `0 0` in either order. `N` counts payload bytes across `Buffers` and `NN` counts control bytes. Read control data from `OOB[:NN]` and inspect `Flags` for `MSG_TRUNC` (payload) or `MSG_CTRUNC` (control data). For one message with control data, use `ReadMsgUDP` or `WriteMsgUDP`.
+
+`UDP_SEGMENT` can split one outgoing message into several datagrams. `UDP_GRO` can combine several datagrams into one incoming message. Allow room for the combined payload and use the segment size in the `UDP_GRO` control message to separate the datagrams.
 
 ## Unix domain sockets
 

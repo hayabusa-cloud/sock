@@ -52,7 +52,9 @@ n, err = receiver.Read(buf[:])
 fmt.Println(n, err)
 ```
 
-[示例](example_linux_test.go)依次输出 `0 true` 和 `0 <nil>`。`DialUDP4` 为 `Read` 和 `Write` 指定固定的对端。要服务多个对端，可以用 `ReadFrom` 获取发送方地址，再把它传给 `WriteTo`。请按所需接收的最大数据报分配缓冲区。超出缓冲区容量的字节会被丢弃，即使用长度为零的缓冲区读取，也会从队列中取走一个数据报。[UDP 回显示例](examples/udp_test.go)
+[示例](example_linux_test.go)依次输出 `0 true` 和 `0 <nil>`。`DialUDP4` 为 `Read` 和 `Write` 设置对端。要服务多个对端，可以将 `ReadFrom` 返回的发送方地址传给 `WriteTo`。[UDP 回显示例](examples/udp_test.go)
+
+默认情况下，每次成功读取都会从队列中取出一个数据报，即使缓冲区长度为零也是如此。请确保缓冲区能容纳预期收到的最大数据报。超出缓冲区容量的字节会被丢弃。
 
 ## TCP 字节流
 
@@ -161,6 +163,8 @@ for len(in) > 0 {
 ```
 
 示例输出 `4 0` 和 `0 0` 两行，顺序不限。`N` 是 `Buffers` 中各缓冲区合计的有效载荷字节数，`NN` 是控制数据的字节数。从 `OOB[:NN]` 读取控制数据，并检查 `Flags` 中的 `MSG_TRUNC`（有效载荷截断）和 `MSG_CTRUNC`（控制数据截断）。收发附带控制数据的单条消息时，使用 `ReadMsgUDP` 或 `WriteMsgUDP`。
+
+发送时，`UDP_SEGMENT` 可以将一条消息拆分为多个数据报。接收时，`UDP_GRO` 可以将多个数据报合并为一条消息。请为合并后的全部有效载荷预留足够的空间，并根据 `UDP_GRO` 控制消息中的分段大小拆分出各个数据报。
 
 ## Unix 域套接字
 

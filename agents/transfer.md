@@ -18,7 +18,11 @@ Choose the end of a [stream copy](../examples/stream_helpers_test.go) from the p
 
 ## Datagrams
 
-Use `ReadFrom` and `WriteTo` to reply to the sender. `DialUDP4` or `DialUDP6` sets a peer for `Read` and `Write`. A short receive buffer discards the rest of that datagram. On Linux, check `ReadMsgUDP` flags for payload or control truncation.
+Use `ReadFrom` and `WriteTo` to reply to the sender. `DialUDP4` or `DialUDP6` sets a peer for `Read` and `Write`. By default, each successful read consumes one datagram. A short buffer discards the rest.
+
+On Linux, `SetUDPSegment(fd, 4)` can split a 12-byte write into three datagrams. If the receiver enables `UDP_GRO` with `SetUDPGRO`, a four-byte read can return the first datagram and discard the other two.
+
+To preserve datagram boundaries with `UDP_GRO`, use `ReadMsgUDP` with room for the combined payload and control data. Check the flags for `MSG_TRUNC` and `MSG_CTRUNC`. If the message is intact and includes a `UDP_GRO` control message, split the payload using the segment size it provides.
 
 In a [Linux batch](../examples/udp_test.go), `k` counts complete message entries. On send, keep `msgs[k:]`. On receive, inspect only `msgs[:k]`. For each entry, `N` counts payload bytes across `Buffers` and `NN` counts control bytes. Use `OOB[:NN]` and check `Flags` for `MSG_TRUNC` and `MSG_CTRUNC` before using the data.
 

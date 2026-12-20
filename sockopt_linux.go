@@ -12,9 +12,9 @@ import "code.hybscloud.com/iofd"
 // These options are only available on Linux and should not be used
 // in cross-platform code.
 
-// SetTCPCork enables or disables the TCP_CORK socket option.
-// When enabled, delays sending data until the cork is removed or
-// the socket buffer is full, allowing for more efficient packet packing.
+// SetTCPCork controls whether TCP holds back partial segments.
+// Clearing TCP_CORK flushes them. Linux can also flush them after
+// about 200 ms while TCP_CORK remains enabled.
 func SetTCPCork(fd *iofd.FD, enable bool) error {
 	return setSockoptInt(fd, SOL_TCP, TCP_CORK, boolToInt(enable))
 }
@@ -37,9 +37,8 @@ func GetTCPQuickAck(fd *iofd.FD) (bool, error) {
 	return v != 0, err
 }
 
-// SetZeroCopy enables or disables the SO_ZEROCOPY socket option.
-// When enabled, allows zero-copy transmission using MSG_ZEROCOPY flag.
-// Requires kernel 4.14+ for TCP and 5.0+ for UDP.
+// SetZeroCopy controls whether sends can request zero-copy transmission
+// with MSG_ZEROCOPY. Enabling SO_ZEROCOPY leaves ordinary writes unchanged.
 func SetZeroCopy(fd *iofd.FD, enable bool) error {
 	return setSockoptInt(fd, SOL_SOCKET, SO_ZEROCOPY, boolToInt(enable))
 }
@@ -62,9 +61,10 @@ func GetTCPKeepIdle(fd *iofd.FD) (int, error) {
 	return getSockoptInt(fd, SOL_TCP, TCP_KEEPIDLE)
 }
 
-// SetTCPDeferAccept sets the TCP_DEFER_ACCEPT socket option.
-// This sets the time (in seconds) to wait for data after accept()
-// before waking up the application.
+// SetTCPDeferAccept sets TCP_DEFER_ACCEPT in seconds. A listener can
+// defer reporting a connection as ready to accept until the peer sends data.
+// Linux rounds positive values up to a TCP retransmission interval.
+// Zero disables deferred accept.
 func SetTCPDeferAccept(fd *iofd.FD, secs int) error {
 	return setSockoptInt(fd, SOL_TCP, TCP_DEFER_ACCEPT, secs)
 }
@@ -121,9 +121,9 @@ func GetTCPNotsentLowat(fd *iofd.FD) (int, error) {
 	return int(uint32(v)), err
 }
 
-// SetUDPSegment sets the UDP_SEGMENT socket option for UDP GSO.
-// This sets the segment size in bytes for UDP Generic Segmentation Offload.
-// The kernel will split large datagrams into segments of this size.
+// SetUDPSegment sets the UDP_SEGMENT payload size in bytes, excluding
+// the UDP header. Linux splits larger writes into datagrams of this size.
+// The last datagram can be shorter. Zero disables segmentation.
 func SetUDPSegment(fd *iofd.FD, segmentSize int) error {
 	return setSockoptInt(fd, SOL_UDP, UDP_SEGMENT, segmentSize)
 }
@@ -133,9 +133,9 @@ func GetUDPSegment(fd *iofd.FD) (int, error) {
 	return getSockoptInt(fd, SOL_UDP, UDP_SEGMENT)
 }
 
-// SetUDPGRO enables or disables the UDP_GRO socket option.
-// When enabled, the kernel coalesces incoming UDP packets
-// before delivering them to the application.
+// SetUDPGRO controls whether Linux can combine multiple datagrams in one
+// receive operation. For combined messages, [UDPConn.ReadMsgUDP] returns
+// the segment size in a UDP_GRO control message if space permits.
 func SetUDPGRO(fd *iofd.FD, enable bool) error {
 	return setSockoptInt(fd, SOL_UDP, UDP_GRO, boolToInt(enable))
 }
