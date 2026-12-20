@@ -263,31 +263,37 @@ func (s *SCTPSocket) connectStatus() error {
 		revents int16
 	}{fd: s.fd.Raw(), events: POLLOUT}
 	var zero zcall.Timespec
-	for {
+	err := retryInterrupted(func() error {
 		n, errno := zcall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1,
 			uintptr(unsafe.Pointer(&zero)), 0, 0, 0)
 		runtime.KeepAlive(&pfd)
 		runtime.KeepAlive(&zero)
-		if errno == EINTR {
-			continue
-		}
-		if errno != 0 {
-			return errFromErrno(errno)
-		}
-		if n == 0 {
-			return ErrInProgress
-		}
-		if pfd.revents&POLLNVAL != 0 {
-			return ErrClosed
-		}
-		if err := GetSocketError(s.fd); err != nil {
-			return err
-		}
-		if pfd.revents&POLLOUT == 0 {
-			return ErrNotConnected
-		}
-		return nil
+		return sctpPollResult(n == 1, errno, pfd.revents)
+	})
+	if err != nil {
+		return err
 	}
+	if err := GetSocketError(s.fd); err != nil {
+		return err
+	}
+	if pfd.revents&POLLOUT == 0 {
+		return ErrNotConnected
+	}
+	return nil
+}
+
+// Only a valid event permits reading SO_ERROR, which consumes the pending error.
+func sctpPollResult(ready bool, errno uintptr, revents int16) error {
+	if errno != 0 {
+		return errFromErrno(errno)
+	}
+	if !ready {
+		return ErrInProgress
+	}
+	if revents&POLLNVAL != 0 {
+		return ErrClosed
+	}
+	return nil
 }
 
 // SCTPDialer provides SCTP connection with configurable timeout.

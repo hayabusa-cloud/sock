@@ -4840,6 +4840,10 @@ func TestAdaptiveConnect_FullBackoff(t *testing.T) {
 
 // --- SCTPDialer tests ---
 
+// Expose the SCTP poll and its result decoder only to the Linux test binary.
+var SCTPPollResultForTest = sctpPollResult
+var SCTPConnectStatusForTest = (*SCTPSocket).connectStatus
+
 func TestSCTPDialer_SetDialTimeout(t *testing.T) {
 	dialer := &SCTPDialer{}
 	dialer.SetDialTimeout(3 * time.Second)

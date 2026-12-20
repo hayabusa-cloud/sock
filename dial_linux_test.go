@@ -92,3 +92,51 @@ func TestDialMaxTimeout(t *testing.T) {
 	}
 	c.Close()
 }
+
+func TestSCTPPollResult(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ready   bool
+		errno   uintptr
+		revents int16
+		want    error
+	}{
+		{"interrupted", false, sock.EINTR, 0, sock.ErrInterrupted},
+		{"poll error", false, sock.EINVAL, 0, sock.ErrInvalidParam},
+		{"pending", false, 0, 0, sock.ErrInProgress},
+		{"invalid descriptor", true, 0, sock.POLLNVAL, sock.ErrClosed},
+		// POLLERR alone is a valid event. SO_ERROR supplies the cause.
+		{"error only", true, 0, sock.POLLERR, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := sock.SCTPPollResultForTest(tc.ready, tc.errno, tc.revents); err != tc.want {
+				t.Fatalf("poll result = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestSCTPConnectStatus(t *testing.T) {
+	s, err := sock.NewSCTPStreamSocket4()
+	if err == sock.ErrProtocolNotSupported || err == sock.ErrAddressFamilyNotSupported {
+		t.Skipf("SCTP unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// A fresh stream socket has no completion event.
+	if err := sock.SCTPConnectStatusForTest(s); err != sock.ErrInProgress {
+		t.Fatalf("idle socket = %v, want ErrInProgress", err)
+	}
+
+	// Linux sets both shutdown flags even on an unconnected socket.
+	// POLLHUP with a clear SO_ERROR must not count as a successful dial.
+	if err := s.Shutdown(sock.SHUT_RDWR); err != sock.ErrNotConnected {
+		t.Fatalf("Shutdown = %v, want ErrNotConnected", err)
+	}
+	if err := sock.SCTPConnectStatusForTest(s); err != sock.ErrNotConnected {
+		t.Fatalf("hangup = %v, want ErrNotConnected", err)
+	}
+}
