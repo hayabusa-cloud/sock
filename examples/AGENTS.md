@@ -1,100 +1,22 @@
-# sock/examples — Generation Guide
+# sock/examples generation guide
 
-Guide for generating higher layer code above `code.hybscloud.com/sock`.
+Start with [doc.go](doc.go). Use the public API from `package sock_test`. Keep socket setup, the result of each call, the next action and the matching close visible.
 
-These files are black-box examples (`package sock_test`): they show how application or runtime code uses `sock` without
-reaching into package internals. Start with `doc.go` for the package-level overview, then open the scenario-specific
-test files.
+| Caller decision | Example |
+|---|---|
+| Read a known length or wait for the peer to finish | [TCP echo](tcp_test.go) and [stream helpers](stream_helpers_test.go) |
+| Reply to a sender, connect to one peer or batch messages | [UDP](udp_test.go) and [empty datagram](../example_linux_test.go) |
+| Poll `Accept`, dispatch handlers and wait for them at shutdown | [Event loop](event_loop_test.go) |
 
-Platform: Linux (recommend 6.18 LTS), Go 1.27+.
+Run `go test -count=1 -timeout=120s -v ./examples` from the module root on Linux. See [caller responsibilities](../AGENTS.md) for socket lifetimes and retry choices.
 
-## Ecosystem Position
+## Stream copies
 
-| Layer                  | Packages               | Responsibility                                                                                       |
-|------------------------|------------------------|------------------------------------------------------------------------------------------------------|
-| Below `sock`           | `zcall`, `iofd`, `iox` | Raw syscalls, fd lifecycle, and non-blocking outcome semantics that `sock` exposes                   |
-| Examples surface       | `sock` + caller code   | Socket lifecycle, explicit `iox.ErrWouldBlock`, deadline-driven adaptive retry, `FD().Raw()` handoff |
-| Direct completion path | `uring`                | SQE/CQE submission on raw fds when caller code wants direct `io_uring` integration                   |
+Choose `iox.CopyNPolicy` for an exact count and `iox.CopyPolicy` for a stream ending at EOF. The examples use `iox.YieldPolicy{}` and set [deadlines](../agents/readiness.md) on the sockets. The socket handles readiness waits before a result reaches the copy policy.
 
-## Boundary
+## `uring` handoff
 
-`sock` owns:
-
-- socket creation, listen, dial, accept, read, write, close
-- `iox` non-blocking semantics at the API boundary (`iox.ErrWouldBlock`, `iox.ErrMore` where applicable)
-- deadline-driven retries and retries of raw `Read` or `Write` callbacks that return `false`
-- raw fd exposure via `FD().Raw()` for readiness/completion handoff
-
-Code above `sock` owns:
-
-- accept / dispatch / shutdown policy
-- polling with `iox.Backoff` when readiness notifications are unavailable
-- readiness or completion integration (`uring`, epoll, or another runtime)
-- protocol logic, handler scheduling, and orchestration
-
-## Default Imports
-
-```go
-import (
-	"bytes"
-	"time"
-
-	"code.hybscloud.com/iox"
-	"code.hybscloud.com/sock"
-)
-```
-
-Import `code.hybscloud.com/uring` for examples that submit io_uring operations.
-
-## Choose a Starting Point
-
-| Need                                        | Start from           | Why                                                                        |
-|---------------------------------------------|----------------------|----------------------------------------------------------------------------|
-| High-level overview of the examples package | `doc.go`             | Explains the examples boundary and reading order                           |
-| TCP echo server or client/server round trip | `tcp_test.go`        | Shows dial/listen, adaptive deadlines, and non-blocking semantics          |
-| UDP request/response                        | `udp_test.go`        | Shows both unconnected and connected UDP flows                             |
-| Manual accept loop above `sock`             | `event_loop_test.go` | Shows caller-owned dispatch and `iox.Backoff` above `sock`                 |
-| `uring` handoff via raw fd                  | `event_loop_test.go` | Shows listener, connected TCP, and bound UDP descriptors |
-
-## Higher Layer Code Rules
-
-1. **With readiness notifications, leave the deadline unset.** After `iox.ErrWouldBlock`, retry `Read` or `Accept` when the socket is readable and `Write` when it is writable.
-2. **When polling, keep one `iox.Backoff` per loop.** Call `Wait()` after `iox.ErrWouldBlock` and `Reset()` after progress, as in the accept loop below.
-3. **Set a deadline to let `sock` retry.** The connection or listener waits internally and returns `sock.ErrTimedOut` if the operation remains blocked past the deadline. [Backoff schedules](../AGENTS.md#backoff)
-4. **Keep the fd handoff explicit.** Keep the socket open while the event loop uses the descriptor borrowed through `FD().Raw()`.
-5. **Use `iox.Copy`, `iox.CopyPolicy`, or `iox.CopyNPolicy`, not `io.Copy`.**
-6. **For TCP streams, prefer `iox.CopyNPolicy` for exact byte counts and `iox.CopyPolicy` for stream-to-EOF flow.**
-   Do not assume one `Read` or `Write` transfers a whole logical message.
-
-## Minimal Shapes
-
-### Manual TCP accept loop
-
-```go
-ln, err := sock.ListenTCP4(laddr)
-if err != nil {
-	return err
-}
-defer ln.Close()
-
-var backoff iox.Backoff
-for {
-	conn, err := ln.Accept()
-	if err == iox.ErrWouldBlock {
-		backoff.Wait()
-		continue
-	}
-	if err != nil {
-		return err
-	}
-	backoff.Reset()
-	go handleConn(conn)
-}
-```
-
-### `uring` handoff
-
-Keep the TCP listener `ln` open while the ring has an accept pending on it.
+[TestFDExtractionForUring](event_loop_test.go) identifies the descriptors without submitting I/O. For a TCP listener `ln` and an initialized `*uring.Uring` from `code.hybscloud.com/uring`, prepare an ordinary accept with the listening descriptor.
 
 ```go
 listenerFD := ln.FD().Raw()
@@ -103,116 +25,65 @@ if err := ring.Accept(uring.ForFD(listenerFD)); err != nil {
 }
 ```
 
-When the event loop receives this accept’s completion, check `cqe.Err()`. On success, `cqe.Res` is the new connection descriptor. Submit `RECV` and `SEND` on that descriptor and close it after the connection’s I/O finishes.
+Keep the listener open through completion. Match the completion to the accept and check `cqe.Err()`. On success, `cqe.Res` is the new connection descriptor. Use it for `RECV` and `SEND`, then close it after those operations finish. A readiness notification from epoll lets you retry `Accept`.
 
-### Adaptive read/write
+## Historical context
 
-```go
-const n = int64(len("hello sock"))
+Parts of `sock` came from `code.hybscloud.com/sox`, whose loop dispatched completions to `HandleAccept` and `HandleData`. The example keeps that division of work in caller code.
 
-var staging bytes.Buffer // bytes.Buffer satisfies iox.Reader and iox.Writer.
-
-conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-if _, err := iox.CopyNPolicy(&staging, conn, n, iox.YieldPolicy{}); err != nil {
-return err
-}
-
-conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-if _, err := iox.CopyNPolicy(conn, &staging, int64(staging.Len()), iox.YieldPolicy{}); err != nil {
-return err
-}
-```
-
-## Avoid
-
-- Do not assume `sock` blocks like `net`.
-- Do not hide `iox.ErrWouldBlock`; it is the control signal for caller-owned loops.
-- Do not route non-blocking stream copies through `io.Copy`; use `iox.Copy`, `iox.CopyPolicy`, `iox.CopyNPolicy`, or
-  another non-blocking-aware helper instead.
-- Do not drop down into `syscall.RawConn` when `FD().Raw()` already gives the descriptor you need.
-
-## File Map
-
-| File                     | Demonstrates                                                                                                                                            |
-|--------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `doc.go`                 | Package overview, boundary, reading order                                                                                                               |
-| `tcp_test.go`            | TCP adaptive echo, pure non-blocking semantics, and staged exact-size / stream-to-EOF helpers via `iox.CopyNPolicy` / `iox.CopyPolicy`                  |
-| `stream_helpers_test.go` | `iox`-compatible helper layer: fixed-size reads, EOF reads, and staged echo through `bytes.Buffer`                                                      |
-| `udp_test.go`            | UDP echo (unconnected `ReadFrom` / `WriteTo`), connected mode (`Read` / `Write`), fd extraction for datagram runtimes                                   |
-| `event_loop_test.go`     | Manual accept/dispatch above `sock`, staged per-connection echo, caller-owned `iox.Backoff`, raw-fd handoff to `uring`, and historical `sox` provenance |
-
-## Run
-
-```bash
-go test -v -count=1 code.hybscloud.com/sock/examples
-```
-
-## `iox` Semantics extension
+## The `iox` effect system
 
 ### The algebra behind `iox`
 
-Every I/O call in `iox` classifies into four observable cases:
+Each I/O call has a result and one of four outcomes.
 
 ```
 Outcome = { OK, WouldBlock, More, Failure }
 ```
 
-`iox.Classify(err)` describes one call. `OK` can mean a short stream write or a complete datagram. On `Failure`, handle the original error. `WouldBlock` and `More` describe how work can resume. For a boolean check, pass `err` to `IsSemantic`, `IsNonFailure`, or `IsProgress`.
-
-For reads and writes, account for the returned count before handling the outcome.
+`iox.Classify(err)` describes one call. `OK` can mean a short stream write or a complete datagram. On `Failure`, handle the original error. Use `iox.IsSemantic`, `iox.IsNonFailure` or `iox.IsProgress` to test the error. Only the count tells you how many bytes moved.
 
 - `WouldBlock` means further progress requires readiness. If a read returns `(2, ErrWouldBlock)`, consume the two bytes before waiting to retry.
 - `More` means the operation remains active. On `(0, ErrMore)`, keep observing the same operation.
 
 Any ordering of `WouldBlock` and `More` comes from an explicit merge policy.
 
-For the current `sock/examples` tree specifically, plain `sock` calls mainly
-surface `ErrWouldBlock` directly. `ErrMore` belongs to the shared `iox`
-classifier vocabulary and appears primarily in the referenced helper/policy
-layers above bare socket syscalls.
+Ordinary `sock` calls expose `ErrWouldBlock` directly. `ErrMore` can appear in a higher layer, such as a multishot request. See the [outcome lattice](../AGENTS.md#the-ioxoutcome-lattice) for wrapped signals and precedence.
 
 ### Semantic errors as algebraic effects
 
-In the algebraic-effects reading, `ErrWouldBlock` and `ErrMore` are *effect constructors* — they suspend the
-copy engine at a well-defined point and yield control to a handler. The handler decides whether to *resume*
-(retry) or *discharge* (return the signal to the caller).
+In the algebraic-effects interpretation, `ErrWouldBlock` and `ErrMore` are *effect constructors*. They suspend the copy engine at a specific operation and give control to a handler. The handler decides whether to *resume* the operation or *discharge* the effect by returning the signal to the caller.
 
-Bare `iox.Copy` returns control to the caller on a semantic signal. A partial write can also produce a recovery error as described below.
+Bare `iox.Copy` returns control on a semantic signal. A partial write can also produce a [recovery error](#partial-writes).
 
 ### SemanticPolicy as effect handler
 
-`SemanticPolicy` is the handler interface. It interprets each suspended effect:
+`SemanticPolicy` interprets each suspended effect. `Op` identifies a direct read or write, or a delegated `WriterTo` or `ReaderFrom` call.
 
 ```
 SemanticPolicy : (Op × SemanticError) → PolicyAction
 PolicyAction   = { Return, Retry }
 ```
 
-where `Op` identifies the site (read-side vs write-side, direct vs WriterTo/ReaderFrom fast path).
+- `PolicyReturn` discharges the effect by propagating the signal to the caller.
+- `PolicyRetry` resumes the operation after `Yield(op)`. The handler can wait for readiness, poll a completion or yield the processor.
 
-- `PolicyReturn` — discharge the effect: propagate the semantic error to the caller.
-- `PolicyRetry`  — resume the effect: call `Yield(op)`, then re-enter the operation.
+### Composing CopyPolicy and CopyNPolicy
 
-`Yield(op)` runs before a retry. It can wait for readiness, poll a completion, or yield the processor. The copy loop then resumes.
-
-### Composition: CopyPolicy and CopyNPolicy
-
-`CopyPolicy` and `CopyNPolicy` compose the copy engine with a handler:
+`CopyPolicy` and `CopyNPolicy` compose the copy engine with a handler.
 
 ```
 CopyPolicy(dst, src, policy) = interpret(policy, Copy(dst, src))
 ```
 
-A nil policy uses `Copy` or `CopyN`. An explicit policy handles exact `ErrWouldBlock` and `ErrMore` signals while work remains. Once the destination accepts the requested count, `CopyNPolicy` returns success.
+A nil policy uses `Copy` or `CopyN`. While work remains, policy callbacks match the exact sentinels. `iox.Classify` also recognizes wrapped errors. Once the destination accepts the requested count, `CopyNPolicy` succeeds without a callback for the final byte.
 
-The copy policies choose which signals to retry.
-
-| Policy                         | WouldBlock         | More   | Character                                     |
-|--------------------------------|--------------------|--------|-----------------------------------------------|
-| `ReturnPolicy`                 | Return             | Return | Free (uninterpreted); identical to bare Copy  |
-| `YieldPolicy`                  | Retry (yield)      | Return | Absorbs readiness stalls, surfaces boundaries |
-| `YieldOnWriteWouldBlockPolicy` | Retry writes and delegated copy calls | Return | Direct reads return to the caller |
-| `PolicyFunc{…}`                | custom             | custom | Fully programmable handler                    |
+| Policy | Would block | More |
+|---|---|---|
+| `ReturnPolicy` | Return | Return |
+| `YieldPolicy` | Retry | Return |
+| `YieldOnWriteWouldBlockPolicy` | Retry writes and delegated copies, return on direct reads | Return |
+| `PolicyFunc` | Caller chooses | Caller chooses |
 
 ### Partial writes
 
@@ -223,7 +94,9 @@ If a destination accepts two bytes of `hello` and returns `ErrWouldBlock`, the g
 
 When `CopyPolicy` delegates to `WriterTo` or `ReaderFrom`, that method owns recovery of any unwritten bytes.
 
-### Summary: the `iox` effect system
+### Summary of the `iox` effect system
+
+This diagram describes the decision at one call. An ordinary result needs no policy callback. The enclosing copy may still have more bytes to transfer.
 
 ```
   I/O call
@@ -232,7 +105,7 @@ When `CopyPolicy` delegates to `WriterTo` or `ReaderFrom`, that method owns reco
   Classify ──► Outcome ∈ {OK, WouldBlock, More, Failure}
                  │
             ┌────┴────┐
-         terminal   semantic (effect)
+         ordinary   semantic (effect)
          (OK/Fail)     │ exact sentinel and work remains
                        ▼
                  SemanticPolicy.On{WouldBlock,More}(op)

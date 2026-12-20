@@ -13,6 +13,8 @@ import (
 	"code.hybscloud.com/iox"
 )
 
+// The socket deadlines in these examples bound waits for readiness.
+// CopyNPolicy counts bytes across reads and writes until it reaches n.
 func copyString(dst iox.Writer, s string) error {
 	_, err := iox.CopyNPolicy(dst, strings.NewReader(s), int64(len(s)), iox.YieldPolicy{})
 	return err
@@ -46,6 +48,8 @@ func echoFixed(conn iox.ReadWriter, n int) error {
 	return err
 }
 
+// The example payload is small and bounded by the sender. A server reading
+// arbitrary input would need a size limit or a streaming response.
 func echoToEOF(conn iox.ReadWriter) (int64, error) {
 	var staging bytes.Buffer
 	if _, err := iox.CopyPolicy(&staging, conn, iox.YieldPolicy{}); err != nil {

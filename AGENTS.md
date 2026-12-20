@@ -1,45 +1,31 @@
 # sock
 
-Use `code.hybscloud.com/sock` for nonblocking socket I/O. [Socket APIs](README.md)
+Use `code.hybscloud.com/sock` with Go 1.27+ for [nonblocking sockets](README.md#overview). Decide who waits for readiness and who owns each descriptor.
 
-- By default, `Read`, `Write`, and `Accept` return `iox.ErrWouldBlock` when the socket is not ready. With `NetSocket`, wait for readiness and retry. A connection retries `Read` or `Write` when the corresponding deadline is set. A listener uses the deadline in effect when `Accept` starts.
-- For a pending TCP or SCTP handshake, `NetSocket.Connect` returns `sock.ErrInProgress`. `DialTCP` and `DialSCTP` return the connection and a nil error. A zero-timeout `TCPDialer` or `SCTPDialer` returns `(nil, sock.ErrInProgress)` in that case. Set a positive timeout to wait for the handshake.
-- `FD()` returns a borrowed `*iofd.FD`. Keep the socket open until I/O using it completes. With `SyscallConn()`, keep it open through each `Control`, `Read`, or `Write` call on the returned handle. Use `s.FD().Dup()` for a descriptor you can close independently.
-- Submit an ordinary io_uring accept on the listener. The caller owns the connection descriptor returned on success. Use it for sends and receives, then close it after the connection’s I/O finishes. [io_uring example](examples/AGENTS.md#uring-handoff)
+- [Choose a wait strategy](agents/readiness.md). Leave deadlines unset for an event loop. On `iox.ErrWouldBlock`, retry when ready. Set a deadline to let the connection or listener retry with backoff.
+- [Count bytes or messages](agents/transfer.md). Account for the returned count before handling the error. Resume a short stream write at the first unwritten byte. An empty UDP datagram counts as one message.
+- [Connect and share descriptors](agents/descriptors.md). `DialTCP4` can return a connection while the handshake is pending. Set a positive `TCPDialer.Timeout` to wait. Keep a socket open until all uses of its borrowed `FD()` finish. An ordinary io_uring accept gives the caller a new descriptor to close.
 
 ## The `iox.Outcome` lattice
 
-For a read or write, account for `n` before handling `err`. If a stream write of `"hello"` accepts three bytes, only `"lo"` remains. Try that suffix immediately on `nil`. If the result carries `iox.ErrWouldBlock`, wait for writability first.
+```text
+          Failure
+          /     \
+         /       \
+ErrWouldBlock   ErrMore
+         \       /
+          \     /
+          nil (OK)
+```
 
-| First matching condition | `iox.Classify(err)` | Caller action |
-|---|---|---|
-| `err == nil` | `iox.OutcomeOK` | Interpret the count according to the socket and operation. |
-| `errors.Is(err, iox.ErrWouldBlock)` | `iox.OutcomeWouldBlock` | Wait for readiness if work remains. |
-| `errors.Is(err, iox.ErrMore)` | `iox.OutcomeMore` | Observe the next result of the same operation, as with a multishot request. The byte count can be zero. |
-| Otherwise | `iox.OutcomeFailure` | Handle the original error. |
+`WouldBlock` and `More` are incomparable. On `iox.ErrWouldBlock`, wait for readiness if work remains. On `iox.ErrMore`, keep observing the same operation, even after zero bytes. Switch on [named outcomes](agents/readiness.md#classify-a-result). `iox.Classify` recognizes wrapped signals and selects `WouldBlock` if both match.
 
-With a nonempty buffer, `TCPConn.Read` returns `(0, io.EOF)` after the peer finishes sending and all queued bytes have been read. At that point `NetSocket.Read` and the borrowed `FD().Read` return `(0, nil)`. On `UDPConn.Read`, `(0, nil)` with a nonempty buffer delivers one empty datagram.
+## The `iox` effect system
 
-The base lattice places `OK` below both `WouldBlock` and `More`, and `Failure` above both. `WouldBlock` and `More` are incomparable. In Go, treat the named outcomes as unordered labels and switch on `iox.Classify(err)`. It recognizes wrapped sentinels and returns `iox.OutcomeWouldBlock` when both match.
+A copy policy can return either signal to the caller or call `Yield` and resume the suspended operation. The policy handles exact sentinels. See [the `iox` effect system](examples/AGENTS.md#the-iox-effect-system) for the algebra, dispatch diagram and partial-write recovery.
 
-## Backoff
+For a resumable handler above the socket, `iox` classifies the I/O result, `kont` represents suspended work, `tempo` tracks what earlier events still require, `cove` checks the current context and `takt` drives the next step. `sess` describes the exchange between peers.
 
-### Caller polling with `iox.Backoff`
+## Check the examples
 
-After `iox.ErrWouldBlock`, retry on a readiness notification if one is available. If you poll, keep one zero-value `iox.Backoff` per loop. `Wait()` consumes one interval and sleeps. `NextDelay()` consumes one interval and returns it for your timer. Call `Reset()` after transferring bytes, receiving a datagram (even an empty one), or accepting a connection. [Accept loop](examples/event_loop_test.go)
-
-Block `k` supplies `k` intervals of `min(k × base, max)` before jitter. The default schedule starts with one 500 µs interval, two 1 ms intervals, then three 1.5 ms intervals. Jitter of up to 12.5% applies after the 100 ms nominal cap.
-
-### Retries inside `sock`
-
-Deadline-driven `Read`, `Write`, and `Accept` calls use `sock`’s private network backoff. A TCP or SCTP dialer with a positive `Timeout` uses it while the handshake is pending.
-
-On Linux, the UDP batch methods `RecvMessages` and `SendMessages` stay nonblocking even with a deadline set. `RecvMessagesAdaptive` honors the read deadline and `SendMessagesAdaptive` honors the write deadline.
-
-On a `SyscallConn()` handle, `Read` and `Write` ignore connection deadlines. If the operation would block, return `false` from the callback so the handle can back off and retry. Return `true` to finish.
-
-The starting tier adapts across operations. Nominal intervals double from 1 ms through 128 ms, then increase by 64 ms up to 640 ms before jitter.
-
-## Verification
-
-Run `make vet test` with Go 1.27+ on native Linux 6.18+.
+Run `go test -count=1 -timeout=120s -run '^Example' -v .` on Linux from the module root. See the [loopback examples](examples/AGENTS.md) for complete exchanges and [contributor guidance](.github/instructions/copilot.instructions.md) for package review.

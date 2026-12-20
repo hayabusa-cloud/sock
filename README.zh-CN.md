@@ -5,300 +5,212 @@
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/sock/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/sock)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Go 语言零分配套接字类型与地址处理库（Unix 系统）。
+在 Unix 系统上用 Go 进行非阻塞套接字 I/O，直接访问文件描述符。
 
-语言: [English](./README.md) | **简体中文** | [Español](./README.es.md) | [日本語](./README.ja.md) | [Français](./README.fr.md)
+[English](./README.md) | **简体中文** | [Español](./README.es.md) | [日本語](./README.ja.md) | [Français](./README.fr.md)
 
 ## 概述
 
-`sock` 提供零分配的 sockaddr 编码、非阻塞套接字操作、套接字选项控制，以及用于接入异步 I/O 运行时的 `iofd.FD` 访问。
+`sock` 是一个 Go 语言库，提供非阻塞的 TCP、UDP 和 Unix 域套接字。套接字尚未就绪时，由谁来等待取决于应用的设计。事件循环可以先尝试读取，再去处理其他连接，等数据到达后回来重试。专门处理一个连接的 goroutine 则可以设置截止时间，让 `sock` 在调用内部重试。
 
-## 操作
-
-- **零分配地址** — Sockaddr 类型直接编码为内核可用的结构；`Raw()` 返回 `unsafe.Pointer`，无序列化，无堆分配。
-- **零开销系统调用** — 所有 I/O 路径均使用 `zcall` 汇编入口直接调用内核，无需经过 Go 运行时调度器。
-- **协议支持** — TCP、UDP、SCTP、Unix 域（stream/dgram/seqpacket）及原始 IP 套接字；每种协议均支持 IPv4 和 IPv6。
-- **自适应 I/O** — 读取、写入和接受连接默认都是非阻塞操作。设置截止时间后，如果套接字尚未就绪，操作会逐步延长等待时间并重试。
-- **io_uring 就绪** — 每个套接字通过 `FD() *iofd.FD` 暴露文件描述符，可直接接入 `uring`、`takt` 及其他异步 I/O 运行时。
-- **UDP 批量 I/O** — `SendMessages`/`RecvMessages` 使用 `sendmmsg(2)`/`recvmmsg(2)` 在单次系统调用中处理多条数据报；自适应变体支持截止时间。
-- **网络链路查询** — `Links`、`LinkByName` 和 `LinkByIndex` 通过 `zcall` 提供 Linux 原生链路枚举；内部用于 IPv6 区域 ID 解析。
-- **套接字选项控制** — 类型安全的辅助函数，覆盖 SO_KEEPALIVE、TCP_NODELAY、SO_LINGER、TCP_USER_TIMEOUT、TCP_NOTSENT_LOWAT、SO_BUSY_POLL、UDP_SEGMENT、UDP_GRO 等。
-
-## 架构
-
-### Sockaddr 接口
-
-`Sockaddr` 接口是零分配地址处理的基础：
-
-```go
-type Sockaddr interface {
-    Raw() (unsafe.Pointer, uint32)  // 直接内核格式
-    Family() uint16                  // AF_INET, AF_INET6, AF_UNIX
-}
-```
-
-地址类型（`SockaddrInet4`、`SockaddrInet6`、`SockaddrUnix`）内嵌原始内核结构并直接返回指针，无需序列化，也无需分配。
-
-### 套接字类型层次
-
-```
-NetSocket（基类）
-├── TCPSocket → TCPConn, TCPListener
-├── UDPSocket → UDPConn
-├── SCTPSocket → SCTPConn, SCTPListener (Linux)
-├── UnixSocket → UnixConn, UnixListener
-└── RawSocket → RawConn (-tags rawsock, CAP_NET_RAW)
-```
-
-接入 io_uring 等异步 I/O 机制时，可以通过 `FD()` 借用套接字的 `*iofd.FD`。使用该描述符或 `SyscallConn` 句柄的操作全部结束后，再关闭套接字。如需可单独关闭的描述符，使用 `s.FD().Dup()` 创建副本。
-
-### 内核集成
-
-```
-应用程序
-    ↓
-sock.TCPConn.Write(data)
-    ↓
-iofd.FD.Write()
-    ↓
-zcall.Write() ← 汇编入口（绕过 Go 运行时）
-    ↓
-Linux 内核
-```
-
-`zcall` 包为 `sock` 提供直接面向内核的原始系统调用入口。
-
-### 自适应 I/O 语义
-
-本包遵循非阻塞 I/O 的**三层进度模型**（Strike-Spin-Adapt）：
-
-1. **Strike**：系统调用 — 通过 `zcall` 直接命中内核
-2. **Spin**：硬件让步 — 本地原子同步（`spin.Pause`）
-3. **Adapt**：软件退避 — 外部 I/O 就绪等待（渐进式休眠）
-
-sock 实现了 **Strike** 和 **Adapt**。由于套接字操作等待的是内核或网络对端而非本地原子操作，因此不使用 Spin。
-
-**关键行为：**
-
-- **默认非阻塞** — 套接字尚未就绪时，`Read`、`Write` 和 `Accept` 返回 `iox.ErrWouldBlock`。收到就绪通知后再重试。如果自行轮询，可用 `iox.Backoff` 控制重试间隔。
-- **设置截止时间后重试** — 在连接或监听器上调用 `SetDeadline`，由 `sock` 控制重试间隔。连接还支持 `SetReadDeadline` 和 `SetWriteDeadline`。
-- **结果分类** — 字节数和返回值表示操作取得的进展，语义错误指引调用方选择下一步操作。连接仍在建立时，`NetSocket.Connect` 返回 `sock.ErrInProgress`。上层辅助函数也使用 `iox.ErrMore`、`iox.Classify`、`iox.IsSemantic` 和 `iox.IsProgress`。
-- **TCP 和 SCTP 连接** — 握手仍在进行时，`DialTCP`、`DialSCTP` 及其 IPv4 和 IPv6 版本返回连接和 `nil` 错误。在相同情况下，若 `Timeout == 0`，`TCPDialer` 和 `SCTPDialer` 返回 `(nil, sock.ErrInProgress)`。
-
-```go
-conn, err := sock.DialTCP4(nil, raddr)
-if err != nil {
-	return err
-}
-defer conn.Close()
-```
-
-将超时设为正值，拨号器就会等待握手完成。本例最多等待五秒。
-
-```go
-dialer := &sock.TCPDialer{Timeout: 5 * time.Second}
-conn, err := dialer.Dial4(nil, raddr)
-if err != nil {
-	return err
-}
-defer conn.Close()
-```
+即使读取的字节数为零，下一步的操作也可能不同。用非空缓冲区读取 UDP 套接字时，`(0, iox.ErrWouldBlock)` 表示接收队列为空，`(0, nil)` 表示收到了一个空数据报。字节数告诉你传输了多少数据，错误值和套接字类型则决定接下来该做什么。
 
 ## 安装
+
+需要 Go 1.27 或更高版本。以下示例在本机运行，使用标准库、`code.hybscloud.com/sock` 和 `code.hybscloud.com/iox`。
 
 ```bash
 go get code.hybscloud.com/sock
 ```
 
-## 使用方法
+## UDP 数据报
 
-### TCP
-
-没有待接受的连接时，`Accept` 默认返回 `iox.ErrWouldBlock`。服务端给监听器和已接受的连接设置同一个截止时间，用这五秒等待连接并读取第一批数据。
+`ListenUDP4` 绑定套接字。端口设为零时，内核会选择一个可用端口。下面第一次调用 `Read` 时会立即返回。随后，发送端连接到该端口，用 `Write(nil)` 发送一个空数据报。接收端设置读取截止时间后，就可以等待数据报到达。
 
 ```go
-ln, err := sock.ListenTCP4(&sock.TCPAddr{Port: 8080})
+receiver, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
 if err != nil {
-	return 0, err
+	panic(err)
+}
+defer receiver.Close()
+
+var buf [1]byte
+n, err := receiver.Read(buf[:])
+fmt.Println(n, iox.IsWouldBlock(err))
+
+sender, err := sock.DialUDP4(nil, receiver.LocalAddr().(*sock.UDPAddr))
+if err != nil {
+	panic(err)
+}
+defer sender.Close()
+
+if _, err := sender.Write(nil); err != nil {
+	panic(err)
+}
+receiver.SetReadDeadline(time.Now().Add(2 * time.Second))
+n, err = receiver.Read(buf[:])
+fmt.Println(n, err)
+```
+
+[示例](example_linux_test.go)依次输出 `0 true` 和 `0 <nil>`。`DialUDP4` 为 `Read` 和 `Write` 指定固定的对端。要服务多个对端，可以用 `ReadFrom` 获取发送方地址，再把它传给 `WriteTo`。请按所需接收的最大数据报分配缓冲区。超出缓冲区容量的字节会被丢弃，即使用长度为零的缓冲区读取，也会从队列中取走一个数据报。[UDP 回显示例](examples/udp_test.go)
+
+## TCP 字节流
+
+TCP 保证字节顺序。一次写入的数据可能需要多次读取才能收全，因此双方需要约定如何判断请求已经结束。这里双方都知道 `"ping"` 占四个字节。`iox.CopyNPolicy` 在多次调用之间累计字节数，服务端输出 `4 ping <nil>`。
+
+```go
+ln, err := sock.ListenTCP4(&sock.TCPAddr{IP: sock.IPv4LoopBack})
+if err != nil {
+	panic(err)
 }
 defer ln.Close()
 
-deadline := time.Now().Add(5 * time.Second)
-ln.SetDeadline(deadline)
-conn, err := ln.Accept()
+dialer := sock.TCPDialer{Timeout: 2 * time.Second}
+client, err := dialer.Dial4(nil, ln.Addr().(*sock.TCPAddr))
 if err != nil {
-	return 0, err
+	panic(err)
+}
+defer client.Close()
+
+deadline := time.Now().Add(2 * time.Second)
+ln.SetDeadline(deadline)
+server, err := ln.Accept()
+if err != nil {
+	panic(err)
+}
+defer server.Close()
+
+client.SetWriteDeadline(deadline)
+server.SetReadDeadline(deadline)
+const msg = "ping"
+const size = int64(len(msg))
+if _, err := iox.CopyNPolicy(client, strings.NewReader(msg), size, iox.YieldPolicy{}); err != nil {
+	panic(err)
+}
+
+var received strings.Builder
+n, err := iox.CopyNPolicy(&received, server, size, iox.YieldPolicy{})
+fmt.Println(n, received.String(), err)
+```
+
+拨号超时用于握手。随后，示例为接受连接、写入和读取设置同一个绝对截止时间。`Accept` 使用调用开始时的截止时间。每个新接受的连接都有独立的截止时间设置。
+
+如果用 EOF 标记请求结束，发送完毕后调用 `Shutdown(sock.SHUT_WR)`。对端可以用 `iox.CopyPolicy` 读到 EOF，之后仍可发回响应。当对端已结束发送且所有数据都已读完时，用非空缓冲区读取 `TCPConn` 会得到 `(0, io.EOF)`，读取底层的 `NetSocket` 或 `FD()` 则会得到 `(0, nil)`。[TCP 示例](examples/tcp_test.go)
+
+### 连接尚在建立时
+
+| TCP 或 SCTP 调用 | 握手尚未完成时的行为 |
+|---|---|
+| `NetSocket.Connect` | 返回 `sock.ErrInProgress`，套接字上的连接尝试仍在进行。 |
+| `DialTCP`、`DialSCTP` 及其 IPv4 和 IPv6 版本 | 返回连接和 `nil`，此后握手仍有可能失败。 |
+| `Timeout` 为零的 `TCPDialer` 或 `SCTPDialer` | 拨号器关闭套接字并返回 `(nil, sock.ErrInProgress)`。 |
+| `Timeout` 为正的拨号器 | 等待握手成功、失败或超时。 |
+
+## 就绪与重试
+
+未设置截止时间时，如果套接字尚未就绪，`Read`、`Write` 和 `Accept` 会返回 `iox.ErrWouldBlock`。先处理已完成的部分，再决定是否等待。假如写入 `"ping"` 时，字节流只接受了 `"pi"`，下次只需发送 `"ng"`。错误值为 `nil` 时可立即继续，收到 `iox.ErrWouldBlock` 时则要等套接字可写。
+
+- **事件循环。** 套接字可读时重试读取或接受连接，可写时重试写入。采用轮询时，遇到阻塞就调用 `iox.Backoff.Wait`，有进展后调用 `Reset`。[接受连接的循环](examples/event_loop_test.go)将每个连接交给一个处理程序，并在关闭时等待所有处理程序结束。
+- **截止时间。** `SetReadDeadline` 和 `SetWriteDeadline` 分别为一个方向启用重试。连接的 `SetDeadline` 同时设置两个方向。若检查时已过截止时间且操作仍会阻塞，调用返回 `sock.ErrTimedOut`。传入 `time.Time{}` 可清除截止时间。
+
+在 Strike–Spin–Adapt 模型中，`sock` 先通过 `zcall` 发起一次非阻塞系统调用（Strike）。套接字是否就绪取决于内核或对端，因此设置截止时间后，重试之间会按退避策略休眠（Adapt）。Spin 层用于处理本地竞争。
+
+## Linux 上的 UDP 批量收发
+
+`SendMessages` 和 `RecvMessages` 分别使用 `sendmmsg` 和 `recvmmsg`。两者都返回消息条数，即使设置了截止时间也保持非阻塞。带 `Adaptive` 后缀的方法会使用对应方向的截止时间。
+
+本例用一个套接字给自己发送两个数据报。`"pi"` 和 `"ng"` 两个缓冲区属于同一条消息，第二条消息为空。每轮循环前进 `k` 个条目，因此一次只处理了部分消息时，下一轮只需处理剩余的消息。
+
+```go
+conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
+if err != nil {
+	panic(err)
 }
 defer conn.Close()
 
-conn.SetReadDeadline(deadline)
-return conn.Read(buf)
-```
-
-```go
-// 客户端
-conn, _ := sock.DialTCP4(nil, &sock.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080})
-conn.SetNoDelay(true)
-conn.Write(data)
-```
-
-### UDP
-
-```go
-// 服务器
-conn, _ := sock.ListenUDP4(&sock.UDPAddr{Port: 5353})
-n, addr, _ := conn.ReadFrom(buf)
-conn.WriteTo(response, addr)
-
-// 客户端
-conn, _ := sock.DialUDP4(nil, &sock.UDPAddr{IP: net.ParseIP("8.8.8.8"), Port: 53})
-conn.Write(query)
-conn.Read(response)
-```
-
-### SCTP（仅 Linux）
-
-要接受 SCTP 关联，请在 [TCP 服务端示例](#tcp)中使用 `sock.ListenSCTP4(&sock.SCTPAddr{Port: 9000})` 创建监听器。
-
-```go
-// 带超时的客户端
-dialer := &sock.SCTPDialer{Timeout: 5 * time.Second}
-conn, _ := dialer.Dial4(nil, &sock.SCTPAddr{IP: net.ParseIP("127.0.0.1"), Port: 9000})
-conn.Write(data)
-```
-
-### Unix 域套接字
-
-要接受 Unix 流套接字连接，请在 [TCP 服务端示例](#tcp)中使用 `sock.ListenUnix("unix", &sock.UnixAddr{Name: "/tmp/app.sock"})` 创建监听器。
-
-```go
-// 数据报套接字
-conn, _ := sock.ListenUnixgram("unixgram", &net.UnixAddr{Name: "/tmp/app.dgram"})
-
-// 套接字对
-pair, _ := sock.UnixConnPair("unix")
-pair[0].Write([]byte("ping"))
-pair[1].Read(buf)
-```
-
-### Raw 套接字（需要 -tags rawsock 和 CAP_NET_RAW）
-
-```go
-// ICMP ping
-sock, _ := sock.NewICMPSocket4()
-sock.SendTo(icmpPacket, &net.IPAddr{IP: net.ParseIP("8.8.8.8")})
-n, addr, _ := sock.RecvFrom(buf)
-```
-
-### 套接字选项
-
-```go
-// TCP 调优
-conn.SetNoDelay(true)              // 禁用 Nagle 算法
-conn.SetKeepAlive(true)            // 启用保活探测
-conn.SetKeepAlivePeriod(30 * time.Second)
-
-// 缓冲区大小
-sock.SetSendBuffer(conn.FD(), 256*1024)
-sock.SetRecvBuffer(conn.FD(), 256*1024)
-
-// SO_LINGER 用于关闭时立即发送 RST
-sock.SetLinger(conn.FD(), true, 0)
-
-// TCP_USER_TIMEOUT 用于检测死连接（Linux）
-sock.SetTCPUserTimeout(conn.FD(), 30000)  // 30秒（毫秒）
-
-// TCP_NOTSENT_LOWAT 减少内存和延迟（Linux）
-sock.SetTCPNotsentLowat(conn.FD(), 16384)
-
-// SO_BUSY_POLL 低延迟轮询（Linux）
-sock.SetBusyPoll(conn.FD(), 50)  // 50微秒
-```
-
-### UDP 批量操作（Linux）
-
-```go
-// 单次系统调用发送多条消息
-msgs := []sock.UDPMessage{
-    {Addr: addr1, Buffers: [][]byte{data1}},
-    {Addr: addr2, Buffers: [][]byte{data2}},
+dst := conn.LocalAddr().(*sock.UDPAddr)
+pending := []sock.UDPMessage{
+	{Addr: dst, Buffers: [][]byte{[]byte("pi"), []byte("ng")}},
+	{Addr: dst},
 }
-n, _ := conn.SendMessages(msgs)
-
-// 接收多条消息
-recvMsgs := []sock.UDPMessage{
-    {Buffers: [][]byte{make([]byte, 1500)}},
-    {Buffers: [][]byte{make([]byte, 1500)}},
+conn.SetDeadline(time.Now().Add(2 * time.Second))
+for len(pending) > 0 {
+	k, err := conn.SendMessagesAdaptive(pending)
+	pending = pending[k:]
+	if err != nil {
+		panic(err)
+	}
 }
-n, _ = conn.RecvMessages(recvMsgs)
 
-// UDP GSO（通用分段卸载）
-sock.SetUDPSegment(conn.FD(), 1400)  // 分段大小
-
-// UDP GRO（通用接收卸载）
-sock.SetUDPGRO(conn.FD(), true)
+in := []sock.UDPMessage{
+	{Buffers: [][]byte{make([]byte, 8)}},
+	{Buffers: [][]byte{make([]byte, 8)}},
+}
+for len(in) > 0 {
+	k, err := conn.RecvMessagesAdaptive(in)
+	for _, msg := range in[:k] {
+		fmt.Println(msg.N, msg.NN)
+	}
+	in = in[k:]
+	if err != nil {
+		panic(err)
+	}
+}
 ```
 
-### Linux 网络链路
+示例输出 `4 0` 和 `0 0` 两行，顺序不限。`N` 是 `Buffers` 中各缓冲区合计的有效载荷字节数，`NN` 是控制数据的字节数。从 `OOB[:NN]` 读取控制数据，并检查 `Flags` 中的 `MSG_TRUNC`（有效载荷截断）和 `MSG_CTRUNC`（控制数据截断）。收发附带控制数据的单条消息时，使用 `ReadMsgUDP` 或 `WriteMsgUDP`。
+
+## Unix 域套接字
+
+`UnixConnPair` 无需路径名就能连接两个本地端点。`"unix"` 用于字节流，`"unixgram"` 用于数据报，`"unixpacket"` 用于有序分组。下面的套接字对传递一个数据报，输出 `ping <nil>`。
 
 ```go
-links, _ := sock.Links()
-lo, _ := sock.LinkByName("lo")
-byIndex, _ := sock.LinkByIndex(lo.Index)
-```
-
-### 错误处理
-
-```go
-// 使用 iox.ErrWouldBlock 的非阻塞读取
-n, err := conn.Read(buf)
-if err == iox.ErrWouldBlock {
-    // 内核未就绪，与事件循环集成或稍后重试
-    return
-}
+pair, err := sock.UnixConnPair("unixgram")
 if err != nil {
-    // 真正的错误（连接重置、关闭等）
-    return
+	panic(err)
 }
+defer pair[0].Close()
+defer pair[1].Close()
 
-// 带截止时间的阻塞读取
-conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-n, err = conn.Read(buf)
-if err == sock.ErrTimedOut {
-    // 截止时间已过
+if _, err := pair[0].Write([]byte("ping")); err != nil {
+	panic(err)
 }
+var buf [8]byte
+n, err := pair[1].Read(buf[:])
+fmt.Println(string(buf[:n]), err)
 ```
 
-### 与 net 包的兼容性
+使用具名套接字时，将 `sock.UnixAddr` 传给 `ListenUnix` 或 `ListenUnixgram`。调用 `WriteTo` 时，`UnixAddr.Net` 必须与套接字类型一致。Linux 将 `@name` 视为抽象地址，Darwin 和 FreeBSD 则将它视为路径名。
 
-本包提供与 Go 标准 `net` 类型的无缝转换：
+## 地址和文件描述符
 
-```go
-// 为兼容性将 net.TCPAddr 转换为 Sockaddr
-netAddr := &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}
-sockaddr := sock.TCPAddrToSockaddr(netAddr)
+`NetSocket` 提供通用的套接字操作。`TCPConn`、`UDPConn` 和 `UnixConn` 在此基础上增加了协议特有的行为和截止时间支持。`TCPAddr`、`UDPAddr` 和 `UnixAddr` 是 Go 标准库 `net` 中对应类型的别名。各监听器的 `Accept` 返回具体的连接类型，因此这些监听器不满足 `net.Listener` 接口。
 
-// 转换回 net.TCPAddr
-tcpAddr := sock.SockaddrToTCPAddr(sockaddr)
+`SockaddrInet4`、`SockaddrInet6` 和 `SockaddrUnix` 按内核格式存储地址。`Raw()` 直接返回指针和长度，无需分配内存或复制地址。可以用 `TCPAddrToSockaddr` 和 `SockaddrToTCPAddr` 在两种表示之间转换。发起 TCP 或 UDP 连接时，若指定本地地址，`LocalAddr()` 保留该请求值。要获得内核实际绑定的地址，可调用 `sock.GetSockname(conn.FD())`。
 
-// 兼容性类型别名
-var _ sock.Conn = conn      // 兼容 net.Conn
-var _ sock.Addr = addr      // 兼容 net.Addr
+`FD()` 返回借用的 `*iofd.FD`。所有使用该描述符的操作结束后才能关闭套接字，这也包括通过 `SyscallConn()` 发起的调用。需要独立关闭描述符时，使用 `FD().Dup()`。将[普通的 io_uring accept 请求](examples/AGENTS.md#uring-handoff)提交到监听套接字上。使用成功完成时返回的新描述符进行流式 I/O，待相关操作全部结束后关闭它。
 
-// 注意：监听器返回具体类型（*TCPConn, *UnixConn）以实现
-// 零分配性能，而非 net.Listener 要求的 net.Conn。
-```
+## 套接字选项和诊断
+
+| 任务 | API |
+|---|---|
+| TCP 和保活探测 | `conn.SetNoDelay(true)`、`conn.SetKeepAlive(true)`、`conn.SetKeepAlivePeriod(30 * time.Second)` |
+| 缓冲区和关闭行为 | `SetSendBuffer`、`SetRecvBuffer`、`SetLinger` |
+| Linux TCP 和轮询 | `SetTCPUserTimeout`（毫秒）、`SetTCPNotsentLowat`（字节）、`SetBusyPoll`（微秒）、`GetTCPInfo` |
+| Linux UDP 卸载 | `SetUDPSegment` 用于发送分段，`SetUDPGRO` 用于接收合并 |
+| Linux 网络接口 | `Links`、`LinkByName`、`LinkByIndex` |
+
+将套接字的 `FD()` 传给选项函数并逐一检查错误。单独启用 `SO_ZEROCOPY` 不会改变普通写入的行为。发送时还需指定 `MSG_ZEROCOPY`。
 
 ## 平台支持
 
-| 平台 | 状态 |
-|------|------|
-| linux/amd64 | 完整 |
-| linux/arm64 | 完整 |
-| linux/riscv64 | 完整 |
-| linux/loong64 | 完整 |
-| darwin/arm64 | 部分 |
-| freebsd/amd64 | 仅交叉编译 |
+| 平台 | 支持范围 |
+|---|---|
+| `linux/amd64`、`linux/arm64`、`linux/riscv64`、`linux/loong64` | Linux 6.18 及以上版本完整支持 |
+| `darwin/arm64` | 部分支持 |
+| `freebsd/amd64` | 仅交叉编译 |
+
+在支持 SCTP 的 Linux 系统上，可将 `sock.SCTPAddr` 与 `ListenSCTP4` 和 `SCTPDialer.Dial4` 配合使用。Linux 原始 IP 套接字 API 需要 `-tags rawsock` 和 `CAP_NET_RAW`。对于 IPv4 ICMP，`NewICMPSocket4` 创建的套接字可用 `SendTo` 和 `RecvFrom` 收发数据，地址类型为 `sock.IPAddr`。
 
 ## 基准测试
 
