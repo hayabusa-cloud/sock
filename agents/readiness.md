@@ -29,8 +29,36 @@ Use the [outcome lattice](../AGENTS.md#the-ioxoutcome-lattice) to distinguish th
 
 ## Backoff
 
-The zero-value `iox.Backoff` supplies `k` intervals of `min(k × 500 µs, 100 ms)` in block `k`, starting at 1, with up to 12.5% jitter after capping. The [accept loop](../examples/event_loop_test.go) resets after each successful accept.
+### Caller polling
 
-Inside `sock`, deadline retries, positive dial timeouts and raw callbacks use a separate network backoff. The starting tier adapts across calls. Before jitter, intervals double from 1 ms to 128 ms, then rise by 64 ms to 640 ms.
+Leave the listener deadline unset and keep one `iox.Backoff` across attempts. Call `Wait()` when the queue is empty and `Reset()` after each accept. The handler takes ownership of each connection and closes it when finished.
+
+```go
+func acceptN(ln *sock.TCPListener, n int, handle func(*sock.TCPConn)) error {
+	var backoff iox.Backoff
+	for n > 0 {
+		conn, err := ln.Accept()
+		if iox.IsWouldBlock(err) {
+			backoff.Wait()
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		backoff.Reset()
+		handle(conn)
+		n--
+	}
+	return nil
+}
+```
+
+The zero-value `iox.Backoff` supplies `k` intervals of `min(k × 500 µs, 100 ms)` in block `k`, starting at 1, with up to 12.5% jitter after capping. See the [accept loop](../examples/event_loop_test.go) for dispatch and shutdown.
+
+### Socket retries
+
+Set a listener or connection deadline or a positive [dial timeout](descriptors.md#pending-handshakes) to let `sock` wait. These paths and [raw callback retries](descriptors.md#raw-callbacks) use a private network backoff. The starting tier adapts across calls. Intervals double from 1 ms to 128 ms, then rise by 64 ms to 640 ms before jitter.
+
+To avoid early CPU wakeups, each wait lasts a full jittered tier, even if it crosses the deadline. On waking, the dialer checks the original handshake first. Success or refusal takes precedence over timeout. Only a still-pending handshake can expire.
 
 Run `go test -timeout=120s -run 'TestEventLoopEcho|TestTCPNonBlockingSemantics' ./examples` to compare caller polling and socket deadlines.

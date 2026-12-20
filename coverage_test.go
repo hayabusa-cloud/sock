@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -4668,15 +4669,6 @@ func TestTCPDialer_Dial_AutoDetect(t *testing.T) {
 	defer conn.Close()
 }
 
-func TestTCPDialer_Dial4_Timeout(t *testing.T) {
-	// Dial to a non-routable address that will timeout
-	dialer := &TCPDialer{Timeout: 50 * time.Millisecond}
-	_, err := dialer.Dial4(nil, &TCPAddr{IP: net.IPv4(10, 255, 255, 1), Port: 9999})
-	if err != ErrTimedOut && err != ErrNetworkUnreachable && err != ErrHostUnreachable {
-		t.Logf("Dial4 timeout: %v (expected ErrTimedOut or network error)", err)
-	}
-}
-
 func TestTCPDialer_Dial4_NilRaddr(t *testing.T) {
 	dialer := &TCPDialer{Timeout: time.Second}
 	_, err := dialer.Dial4(nil, nil)
@@ -4794,7 +4786,6 @@ func TestAdaptiveConnect_ImmediateSuccess(t *testing.T) {
 
 	addr := ln.Addr().(*net.TCPAddr)
 
-	// Create socket and use adaptiveConnect directly
 	sock, err := NewTCPSocket4()
 	if err != nil {
 		t.Fatalf("NewTCPSocket4: %v", err)
@@ -4808,36 +4799,43 @@ func TestAdaptiveConnect_ImmediateSuccess(t *testing.T) {
 	}
 }
 
-func TestAdaptiveConnect_ZeroTimeout(t *testing.T) {
-	// With zero timeout, should return ErrInProgress immediately
-	sock, err := NewTCPSocket4()
-	if err != nil {
-		t.Fatalf("NewTCPSocket4: %v", err)
+func TestAdaptiveConnect_NoWait(t *testing.T) {
+	for _, err := range []error{nil, ErrConnectionRefused} {
+		if got := waitConnect(err, time.Second, nil); got != err {
+			t.Fatalf("immediate result = %v, want %v", got, err)
+		}
 	}
-	defer sock.Close()
-
-	// Connect to non-listening port
-	sa := NewSockaddrInet4([4]byte{127, 0, 0, 1}, 59998)
-	err = adaptiveConnect(sock.NetSocket, sa, 0)
-	if err != ErrInProgress && err != ErrConnectionRefused {
-		t.Logf("adaptiveConnect zero timeout: %v", err)
+	if err := waitConnect(ErrInProgress, 0, nil); err != ErrInProgress {
+		t.Fatalf("pending dial with zero timeout = %v, want ErrInProgress", err)
 	}
 }
 
-func TestAdaptiveConnect_AlreadyExpired(t *testing.T) {
-	sock, err := NewTCPSocket4()
-	if err != nil {
-		t.Fatalf("NewTCPSocket4: %v", err)
-	}
-	defer sock.Close()
-
-	// Use very short timeout that will expire immediately
-	sa := NewSockaddrInet4([4]byte{10, 255, 255, 1}, 9999)
-	err = adaptiveConnect(sock.NetSocket, sa, time.Nanosecond)
-	// Should timeout or get network error
-	if err != ErrTimedOut && err != ErrNetworkUnreachable && err != ErrHostUnreachable && err != ErrInProgress {
-		t.Logf("adaptiveConnect expired: %v", err)
-	}
+func TestAdaptiveConnect_FullBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Even the shortest jittered tier outlasts this timeout.
+		const timeout = time.Microsecond
+		for _, tc := range []struct{ probe, want error }{
+			{ErrInProgress, ErrTimedOut},
+			{nil, nil},
+			{ErrConnectionRefused, ErrConnectionRefused},
+		} {
+			b := netBackoff{tier: int(globalStartTier.Load())}
+			d := b.duration()
+			start := time.Now()
+			probes := 0
+			err := waitConnect(ErrInProgress, timeout, func() error {
+				probes++
+				return tc.probe
+			})
+			elapsed := time.Since(start)
+			if elapsed < d-d/8 || elapsed > d+d/8 {
+				t.Fatalf("waited %v, want one jittered %v tier", elapsed, d)
+			}
+			if probes != 1 || err != tc.want {
+				t.Fatalf("probe %v: got %d probes and %v, want one probe and %v", tc.probe, probes, err, tc.want)
+			}
+		}
+	})
 }
 
 // --- SCTPDialer tests ---
@@ -5092,22 +5090,6 @@ func TestUnixConn_Read_StreamEOF(t *testing.T) {
 	n, err = pair[0].Read(buf)
 	if err != io.EOF {
 		t.Logf("Expected EOF, got: n=%d, err=%v", n, err)
-	}
-}
-
-// adaptiveConnect connection refused
-func TestAdaptiveConnect_ConnectionRefused(t *testing.T) {
-	sock, err := NewTCPSocket4()
-	if err != nil {
-		t.Fatalf("NewTCPSocket4: %v", err)
-	}
-	defer sock.Close()
-
-	// Connect to a port that's definitely not listening
-	sa := NewSockaddrInet4([4]byte{127, 0, 0, 1}, 1) // Port 1 is usually not listening
-	err = adaptiveConnect(sock.NetSocket, sa, 100*time.Millisecond)
-	if err != ErrConnectionRefused && err != ErrTimedOut {
-		t.Logf("adaptiveConnect to closed port: %v", err)
 	}
 }
 
@@ -5813,22 +5795,6 @@ func TestSetLinger_Error(t *testing.T) {
 	err = SetLinger(sock.fd, true, 0)
 	if err == nil {
 		t.Error("expected error on closed socket")
-	}
-}
-
-func TestAdaptiveConnect_NanoTimeout(t *testing.T) {
-	sock, err := NewTCPSocket4()
-	if err != nil {
-		t.Fatalf("NewTCPSocket4: %v", err)
-	}
-	defer sock.Close()
-
-	// Connect to non-routable address with nearly expired timeout
-	raddr := NewSockaddrInet4([4]byte{198, 51, 100, 1}, 12345) // TEST-NET-2
-	err = adaptiveConnect(sock.NetSocket, raddr, 1*time.Nanosecond)
-	// Should get ErrTimedOut quickly since deadline is essentially expired
-	if err != ErrTimedOut && err != ErrInProgress {
-		t.Logf("adaptiveConnect with nano timeout: %v", err)
 	}
 }
 
@@ -8041,7 +8007,7 @@ func TestSCTPConn_ReadWrite(t *testing.T) {
 		t.Fatalf("new stream socket: %v", err)
 	}
 	sa := sctpAddrToSockaddr4(raddr)
-	if err := adaptiveConnect(csock.NetSocket, sa, 2*time.Second); err != nil {
+	if err := csock.dial(sa, 2*time.Second); err != nil {
 		csock.Close()
 		t.Fatalf("connect: %v", err)
 	}
@@ -8644,20 +8610,6 @@ func TestDecodeSockaddr_UnknownFamily(t *testing.T) {
 	if result != nil {
 		t.Errorf("expected nil for unknown family, got %v", result)
 	}
-}
-
-// --- adaptiveConnect edge case ---
-
-func TestAdaptiveConnect_ImmediateConnect(t *testing.T) {
-	// Unix sockets connect immediately
-	pair, err := UnixConnPair("unix")
-	if err != nil {
-		t.Fatalf("UnixConnPair: %v", err)
-	}
-	defer pair[0].Close()
-	defer pair[1].Close()
-
-	// Already connected, connect returns EISCONN → nil (success)
 }
 
 // --- NewNetTCPSocket/NewNetUDPSocket/NewNetUnixSocket ---
@@ -9465,13 +9417,6 @@ func TestDialTCP6_WithLaddr_Cov2(t *testing.T) {
 	defer conn.Close()
 }
 
-func TestDialTCP6_ConnectError(t *testing.T) {
-	// Connect to a port that's not listening (should get error)
-	_, err := DialTCP6(nil, &TCPAddr{IP: net.IPv6loopback, Port: 1})
-	// Either ErrInProgress (non-blocking) or connection refused
-	_ = err
-}
-
 func TestTCPDialer_Dial6_WithLaddr_Cov2(t *testing.T) {
 	ln, err := ListenTCP6(&TCPAddr{IP: net.IPv6loopback, Port: 0})
 	if err != nil {
@@ -9835,25 +9780,6 @@ func TestDialUnix_Unixgram(t *testing.T) {
 	defer conn.Close()
 }
 
-// --- adaptiveConnect timeout path ---
-
-func TestAdaptiveConnect_Timeout(t *testing.T) {
-	// Connect to an unreachable address with a short timeout
-	sock, err := NewTCPSocket4()
-	if err != nil {
-		t.Fatalf("NewTCPSocket4: %v", err)
-	}
-	defer sock.Close()
-	// RFC 5737 TEST-NET: 192.0.2.1 — packets are silently dropped
-	sa := &SockaddrInet4{}
-	sa.SetAddr([4]byte{192, 0, 2, 1})
-	sa.SetPort(9999)
-	err = adaptiveConnect(sock.NetSocket, sa, 50*time.Millisecond)
-	if err != ErrTimedOut && err != nil {
-		// ErrTimedOut is the expected path; other errors are also acceptable
-	}
-}
-
 // --- ListenTCP4/6 Listen error path ---
 
 func TestListenTCP4_ListenError_Cov2(t *testing.T) {
@@ -9876,26 +9802,6 @@ func TestSCTPListener_AcceptSocket_ClosedCov(t *testing.T) {
 	_, err = ln.AcceptSocket()
 	if err == nil {
 		t.Error("expected error from closed listener")
-	}
-}
-
-// --- SCTPDialer Dial4/6 connect error ---
-
-func TestSCTPDialer_Dial4_ConnectError(t *testing.T) {
-	dialer := &SCTPDialer{Timeout: 50 * time.Millisecond}
-	_, err := dialer.Dial4(nil, &SCTPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 9999})
-	// Should timeout or get connection refused
-	if err == nil {
-		t.Error("expected connection error")
-	}
-}
-
-func TestSCTPDialer_Dial6_ConnectError(t *testing.T) {
-	dialer := &SCTPDialer{Timeout: 50 * time.Millisecond}
-	_, err := dialer.Dial6(nil, &SCTPAddr{IP: net.IPv6loopback, Port: 1})
-	// Should get connection refused
-	if err == nil {
-		t.Error("expected connection error")
 	}
 }
 
@@ -10110,19 +10016,6 @@ func TestDialSCTP6_WithLaddr_Cov3(t *testing.T) {
 	defer conn.Close()
 }
 
-// --- DialSCTP connect error (exercises connect error + close in DialSCTP4/6) ---
-
-func TestDialSCTP4_ConnectRefused(t *testing.T) {
-	_, err := DialSCTP4(nil, &SCTPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1})
-	// Either ErrInProgress (non-blocking) or connection refused
-	_ = err
-}
-
-func TestDialSCTP6_ConnectRefused(t *testing.T) {
-	_, err := DialSCTP6(nil, &SCTPAddr{IP: net.IPv6loopback, Port: 1})
-	_ = err
-}
-
 // --- SCTPSocket Protocol SEQPACKET case ---
 
 func TestSCTPSocket_Protocol_SeqPacket_Cov3(t *testing.T) {
@@ -10153,7 +10046,7 @@ func TestSCTPListener_AcceptSocket_Success(t *testing.T) {
 		t.Fatalf("new stream socket: %v", err)
 	}
 	sa := sctpAddrToSockaddr4(raddr)
-	if err := adaptiveConnect(csock.NetSocket, sa, 2*time.Second); err != nil {
+	if err := csock.dial(sa, 2*time.Second); err != nil {
 		csock.Close()
 		t.Fatalf("connect: %v", err)
 	}

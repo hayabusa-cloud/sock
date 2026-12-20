@@ -48,6 +48,34 @@ func TestUnixStreamEmptyRead(t *testing.T) {
 	}
 }
 
+func TestReadReadyAfterDeadline(t *testing.T) {
+	pair, err := sock.UnixConnPair("unix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+
+	synctest.Test(t, func(t *testing.T) {
+		// The byte arrives after expiry but before the shortest jittered tier.
+		start := time.Now()
+		pair[0].SetReadDeadline(start.Add(time.Microsecond))
+		time.AfterFunc(100*time.Microsecond, func() {
+			if n, err := pair[1].Write([]byte{'x'}); n != 1 || err != nil {
+				t.Errorf("Write = (%d, %v)", n, err)
+			}
+		})
+		var buf [1]byte
+		n, err := pair[0].Read(buf[:])
+		if n != 1 || err != nil || buf[0] != 'x' {
+			t.Fatalf("Read = (%d, %v, %q), want the queued byte", n, err, buf)
+		}
+		if elapsed := time.Since(start); elapsed < 875*time.Microsecond {
+			t.Fatalf("Read returned after %v, before a full backoff tier", elapsed)
+		}
+	})
+}
+
 func TestClearReadDeadlineDuringRetry(t *testing.T) {
 	c, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {

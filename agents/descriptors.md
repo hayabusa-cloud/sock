@@ -5,7 +5,7 @@
 | TCP or SCTP call | Result while pending |
 |---|---|
 | `NetSocket.Connect` | `sock.ErrInProgress`. The caller retains the socket and the attempt is underway. |
-| `DialTCP`, `DialSCTP` and their family variants | A connection and `nil`. For TCP on Linux, wait for writability and check `sock.GetSocketError(conn.FD())` before relying on success. This check clears the pending socket error. |
+| `DialTCP`, `DialSCTP` and their family variants | A connection and `nil`. On Linux, wait for writability or an error and check `sock.GetSocketError(conn.FD())`. An SCTP refusal can signal only an error. This check clears the pending socket error. |
 | `TCPDialer` or `SCTPDialer` with zero `Timeout` | `(nil, sock.ErrInProgress)`. The dialer closes the socket. |
 | Dialer with positive `Timeout` | The dialer waits for success, failure or timeout. Set I/O deadlines separately. |
 
