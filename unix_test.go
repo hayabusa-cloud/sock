@@ -193,12 +193,8 @@ func TestListenUnixgramErrors(t *testing.T) {
 		if conn.LocalAddr() == nil {
 			t.Error("LocalAddr() returned nil")
 		}
-		// RemoteAddr returns typed nil (*UnixAddr) for unconnected sockets
-		raddr := conn.RemoteAddr()
-		if raddr != nil {
-			if ua, ok := raddr.(*UnixAddr); ok && ua != nil {
-				t.Error("RemoteAddr() should be nil for unconnected socket")
-			}
+		if conn.RemoteAddr() != nil {
+			t.Error("RemoteAddr() should be nil for unconnected socket")
 		}
 	})
 }

@@ -94,10 +94,27 @@ type UnixConn struct {
 //go:nosplit
 func (c *UnixConn) LocalAddr() Addr { return c.laddr }
 
-// RemoteAddr returns the remote address.
+// Connect connects the socket to addr. For Unix datagrams it also
+// refreshes [UnixConn.RemoteAddr]. Call it with exclusive access to the connection.
+func (c *UnixConn) Connect(addr Sockaddr) error {
+	if err := c.UnixSocket.Connect(addr); err != nil {
+		return err
+	}
+	if c.Protocol() == UnderlyingProtocolDgram {
+		c.raddr = SockaddrToUnixAddr(c.datagramPeer(), "unixgram")
+	}
+	return nil
+}
+
+// RemoteAddr returns the peer address, or nil if none is known.
 //
 //go:nosplit
-func (c *UnixConn) RemoteAddr() Addr { return c.raddr }
+func (c *UnixConn) RemoteAddr() Addr {
+	if c.raddr == nil {
+		return nil
+	}
+	return c.raddr
+}
 
 // SetDeadline sets both read and write deadlines.
 // A zero value disables the deadline (pure non-blocking mode).

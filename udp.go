@@ -110,8 +110,25 @@ type UDPConn struct {
 //go:nosplit
 func (c *UDPConn) LocalAddr() Addr { return c.laddr }
 
+// Connect sets the default datagram peer and refreshes [UDPConn.RemoteAddr].
+// Call it with exclusive access to the connection.
+func (c *UDPConn) Connect(addr Sockaddr) error {
+	if err := c.UDPSocket.Connect(addr); err != nil {
+		return err
+	}
+	c.raddr = SockaddrToUDPAddr(c.datagramPeer())
+	return nil
+}
+
+// RemoteAddr returns the peer address, or nil if none is known.
+//
 //go:nosplit
-func (c *UDPConn) RemoteAddr() Addr { return c.raddr }
+func (c *UDPConn) RemoteAddr() Addr {
+	if c.raddr == nil {
+		return nil
+	}
+	return c.raddr
+}
 
 func (c *UDPConn) SetDeadline(t time.Time) error {
 	c.deadline.setDeadline(t)
@@ -158,9 +175,6 @@ func (c *UDPConn) Read(buf []byte) (int, error) {
 
 // Write sends one datagram to the connected peer. An empty buf sends an empty datagram.
 func (c *UDPConn) Write(buf []byte) (int, error) {
-	if c.raddr == nil {
-		return 0, ErrNotConnected
-	}
 	return adaptiveWrite(func() (int, error) { return c.UDPSocket.Write(buf) }, &c.deadline)
 }
 

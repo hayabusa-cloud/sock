@@ -707,10 +707,7 @@ func TestListenUDP6(t *testing.T) {
 	if conn.LocalAddr() == nil {
 		t.Error("Expected non-nil local address")
 	}
-	// RemoteAddr returns nil for unconnected sockets
-	// Note: Due to Go's interface semantics, checking conn.RemoteAddr() == nil
-	// may fail even when raddr is nil. The underlying *UDPAddr is nil.
-	if addr, ok := conn.RemoteAddr().(*UDPAddr); ok && addr != nil {
+	if conn.RemoteAddr() != nil {
 		t.Error("Expected nil remote address for unconnected socket")
 	}
 }
@@ -2419,7 +2416,9 @@ func TestTCPListener_AcceptSocket(t *testing.T) {
 	}
 }
 
-// UnixListener AcceptSocket Test
+type unixListenerSocket struct{ *UnixListener }
+
+func (l unixListenerSocket) Accept() (Socket, error) { return l.AcceptSocket() }
 
 func TestUnixListener_AcceptSocket(t *testing.T) {
 	name := "@test-accept-socket-" + time.Now().Format("150405.000000000")
@@ -2430,28 +2429,25 @@ func TestUnixListener_AcceptSocket(t *testing.T) {
 	}
 	defer listener.Close()
 
-	// Dial in background
-	go func() {
-		conn, err := DialUnix("unix", nil, laddr)
-		if err == nil || err == ErrInProgress {
-			if conn != nil {
-				time.Sleep(10 * time.Millisecond)
-				conn.Close()
-			}
-		}
-	}()
-
-	// Set deadline
-	listener.SetDeadline(time.Now().Add(100 * time.Millisecond))
-
-	sock, err := listener.AcceptSocket()
-	if err != nil {
-		if err != ErrTimedOut && err != ErrWouldBlock {
-			t.Logf("AcceptSocket: %v", err)
-		}
+	var l ListenerSocket = unixListenerSocket{listener}
+	if conn, err := l.Accept(); conn != nil || err != iox.ErrWouldBlock {
+		t.Fatalf("Accept on empty queue = (%v, %v)", conn, err)
 	}
-	if sock != nil {
-		sock.Close()
+	client, err := DialUnix("unix", nil, laddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := listener.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := l.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, ok := conn.(*UnixConn); !ok {
+		t.Fatalf("Accept returned %T, want *UnixConn", conn)
 	}
 }
 
