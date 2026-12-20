@@ -38,7 +38,14 @@
 //
 // [TCPAddr], [UDPAddr], and [UnixAddr] are aliases for the corresponding
 // net types. [Sockaddr] exposes the underlying kernel address directly.
-// Listener Accept methods return concrete connections.
+// Built-in listeners return concrete connections from Accept and a
+// [Socket] from AcceptSocket. To implement [ListenerSocket], embed a
+// listener in a wrapper and have its Accept method call AcceptSocket.
+//
+// To set or change a datagram peer, call [UDPConn.Connect] or
+// [UnixConn.Connect] with exclusive access to the connection. These
+// methods refresh RemoteAddr from the kernel. Changing the peer through
+// the embedded socket or a raw descriptor bypasses that update.
 //
 // [NetSocket.FD] returns a borrowed [iofd.FD]. Keep the socket open until
 // all operations using it have finished, including calls on a handle from

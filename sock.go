@@ -194,6 +194,14 @@ func (s *NetSocket) Connect(addr Sockaddr) error {
 	return nil
 }
 
+// datagramPeer reads the address selected by the kernel after Connect.
+// A disconnect leaves no peer. A lookup failure also leaves the address
+// unknown, but the connect has already succeeded.
+func (s *NetSocket) datagramPeer() Sockaddr {
+	peer, _ := GetPeername(s.fd)
+	return peer
+}
+
 func (s *NetSocket) Shutdown(how int) error {
 	raw := s.fd.Raw()
 	if raw < 0 {
