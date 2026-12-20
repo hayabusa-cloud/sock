@@ -148,6 +148,10 @@ func TestTCPNonBlockingSemantics(t *testing.T) {
 		t.Fatalf("Write: %v", err)
 	}
 	conn.SetReadDeadline(time.Now().Add(time.Second))
+	// An empty stream buffer leaves the request available for the next read.
+	if n, err := conn.Read(buf[:0]); n != 0 || err != nil {
+		t.Fatalf("empty read: got (%d, %v), want (0, nil)", n, err)
+	}
 	got, err := readStringN(conn, len(msg))
 	if err != nil {
 		t.Fatalf("Read with data: %v", err)
@@ -156,8 +160,8 @@ func TestTCPNonBlockingSemantics(t *testing.T) {
 		t.Fatalf("Read: got %q, want %q", got, msg)
 	}
 
-	// Once the peer finishes sending and the queue drains, a zero count
-	// means EOF on TCPConn. The underlying socket exposes the kernel result.
+	// After the peer finishes sending and the queue drains, a nonempty
+	// buffer lets TCPConn report EOF. NetSocket exposes the kernel result.
 	if err := client.Shutdown(sock.SHUT_WR); err != nil {
 		t.Fatal(err)
 	}

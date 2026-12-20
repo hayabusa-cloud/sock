@@ -8,7 +8,9 @@ A nonblocking socket tries the operation first. Give one layer responsibility fo
 | Polling loop | Keep one `iox.Backoff` per loop. Call `Wait()` to sleep or `NextDelay()` to schedule a timer. Each consumes one interval. `Reset()` after progress, including an accept or an empty datagram. |
 | Goroutine using deadlines | Set the corresponding deadline before the call. The connection or listener retries internally and reports `sock.ErrTimedOut` if it remains blocked when it checks the deadline. |
 
-`SetDeadline` covers both directions on a connection. `SetReadDeadline` and `SetWriteDeadline` select one. Clear with `time.Time{}`. `Accept` takes the listener deadline at entry. Each accepted connection starts with its own deadlines unset.
+`SetDeadline` covers both directions on a connection. `SetReadDeadline` and `SetWriteDeadline` select one. A pending call checks the current deadline each time an attempt would block. Clear it with `time.Time{}` to get `iox.ErrWouldBlock` on the next such attempt. An in-flight sleep can finish first. `time.Unix(0, 0)` sets an expired deadline.
+
+`Accept` takes the listener deadline at entry. Each accepted connection starts with its own deadlines unset.
 
 On Linux, `RecvMessages` and `SendMessages` always return directly. Their `Adaptive` variants honor the corresponding deadline. A [raw callback](descriptors.md#raw-callbacks) controls retries itself.
 

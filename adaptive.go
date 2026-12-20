@@ -7,6 +7,7 @@
 package sock
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -24,7 +25,7 @@ import (
 //
 // By default, operations return iox.ErrWouldBlock immediately (pure non-blocking).
 // Setting a deadline activates the Adapt loop: retry with progressive sleep and
-// jitter until success or timeout.
+// jitter until completion, timeout, or a return to nonblocking mode.
 
 // deadlineState holds read and write deadlines for adaptive I/O.
 // Zero time means no deadline (non-blocking mode).
@@ -33,336 +34,109 @@ type deadlineState struct {
 	write atomic.Int64 // Unix nano timestamp, 0 = no deadline
 }
 
-// setReadDeadline sets the read deadline.
-// Zero time disables the deadline (pure non-blocking mode).
+// deadlineNanos reserves zero for an unset deadline. Clamp dates outside
+// the positive Unix nanosecond range so a past deadline stays expired and
+// a distant future deadline cannot wrap into the past.
+func deadlineNanos(t time.Time) int64 {
+	switch {
+	case t.IsZero():
+		return 0
+	case !t.After(time.Unix(0, 0)):
+		return -1
+	case t.After(time.Unix(0, math.MaxInt64)):
+		return math.MaxInt64
+	default:
+		return t.UnixNano()
+	}
+}
+
 func (d *deadlineState) setReadDeadline(t time.Time) {
-	if t.IsZero() {
-		d.read.Store(0)
-	} else {
-		d.read.Store(t.UnixNano())
-	}
+	d.read.Store(deadlineNanos(t))
 }
 
-// setWriteDeadline sets the write deadline.
-// Zero time disables the deadline (pure non-blocking mode).
 func (d *deadlineState) setWriteDeadline(t time.Time) {
-	if t.IsZero() {
-		d.write.Store(0)
-	} else {
-		d.write.Store(t.UnixNano())
-	}
+	d.write.Store(deadlineNanos(t))
 }
 
-// setDeadline sets both read and write deadlines.
 func (d *deadlineState) setDeadline(t time.Time) {
-	d.setReadDeadline(t)
-	d.setWriteDeadline(t)
+	ns := deadlineNanos(t)
+	d.read.Store(ns)
+	d.write.Store(ns)
 }
 
-// readDeadline returns the read deadline as time.Time.
-// Returns zero time if no deadline is set.
-func (d *deadlineState) readDeadline() time.Time {
-	ns := d.read.Load()
+// retryDeadline decides whether to wait after a would-block result.
+// Only a future deadline permits another attempt.
+func retryDeadline(ns int64) error {
 	if ns == 0 {
-		return time.Time{}
+		return iox.ErrWouldBlock
 	}
-	return time.Unix(0, ns)
-}
-
-// writeDeadline returns the write deadline as time.Time.
-// Returns zero time if no deadline is set.
-func (d *deadlineState) writeDeadline() time.Time {
-	ns := d.write.Load()
-	if ns == 0 {
-		return time.Time{}
+	if time.Now().UnixNano() >= ns {
+		return ErrTimedOut
 	}
-	return time.Unix(0, ns)
+	return nil
 }
 
-// hasReadDeadline returns true if a read deadline is set.
-func (d *deadlineState) hasReadDeadline() bool {
-	return d.read.Load() != 0
-}
-
-// hasWriteDeadline returns true if a write deadline is set.
-func (d *deadlineState) hasWriteDeadline() bool {
-	return d.write.Load() != 0
-}
-
-// readExpired returns true if the read deadline has passed.
-func (d *deadlineState) readExpired() bool {
-	ns := d.read.Load()
-	if ns == 0 {
-		return false
-	}
-	return time.Now().UnixNano() >= ns
-}
-
-// writeExpired returns true if the write deadline has passed.
-func (d *deadlineState) writeExpired() bool {
-	ns := d.write.Load()
-	if ns == 0 {
-		return false
-	}
-	return time.Now().UnixNano() >= ns
-}
-
-// retryInterrupted restarts a syscall attempt until it stops returning EINTR.
-// Wait policy starts only after the operation reaches ErrWouldBlock.
-func retryInterrupted(call func() error) error {
+// retryInterrupted restarts the same syscall without waiting for readiness.
+func retryInterrupted[T any](call func() (T, error)) (T, error) {
 	for {
-		err := call()
+		result, err := call()
 		if err != ErrInterrupted {
-			return err
+			return result, err
 		}
 	}
 }
 
-// adaptiveRead performs an adaptive read operation.
-// If no deadline is set, returns immediately (non-blocking).
-// If a deadline is set, retries with backoff until success or deadline exceeded.
-//
-// Parameters:
-//   - readFn: the underlying non-blocking read function
-//   - deadline: the deadline state
-//
-// Returns:
-//   - n: bytes read
-//   - err: nil on success, iox.ErrWouldBlock if non-blocking and not ready,
-//     ErrTimedOut if deadline exceeded
-func adaptiveRead(readFn func() (int, error), deadline *deadlineState) (int, error) {
-	// First attempt (Strike)
-	var n int
-	var err error
-	err = retryInterrupted(func() error {
-		n, err = readFn()
-		return err
-	})
-	if err != iox.ErrWouldBlock {
-		return n, err
-	}
-
-	// No deadline set: return immediately (non-blocking contract)
-	if !deadline.hasReadDeadline() {
-		return n, err
-	}
-
-	// Check if already expired
-	if deadline.readExpired() {
-		return n, ErrTimedOut
-	}
-
-	// Adapt: retry with backoff until deadline
-	var backoff netBackoff
-	for {
-		backoff.wait()
-
-		err = retryInterrupted(func() error {
-			n, err = readFn()
-			return err
-		})
-		if err != iox.ErrWouldBlock {
-			backoff.done()
-			return n, err
-		}
-
-		if deadline.readExpired() {
-			return n, ErrTimedOut
-		}
-	}
-}
-
-// adaptiveWrite performs an adaptive write operation.
-// If no deadline is set, returns immediately (non-blocking).
-// If a deadline is set, retries with backoff until success or deadline exceeded.
-//
-// Parameters:
-//   - writeFn: the underlying non-blocking write function
-//   - deadline: the deadline state
-//
-// Returns:
-//   - n: bytes written
-//   - err: nil on success, iox.ErrWouldBlock if non-blocking and not ready,
-//     ErrTimedOut if deadline exceeded
-func adaptiveWrite(writeFn func() (int, error), deadline *deadlineState) (int, error) {
-	// First attempt (Strike)
-	var n int
-	var err error
-	err = retryInterrupted(func() error {
-		n, err = writeFn()
-		return err
-	})
-	if err != iox.ErrWouldBlock {
-		return n, err
-	}
-
-	// No deadline set: return immediately (non-blocking contract)
-	if !deadline.hasWriteDeadline() {
-		return n, err
-	}
-
-	// Check if already expired
-	if deadline.writeExpired() {
-		return n, ErrTimedOut
-	}
-
-	// Adapt: retry with backoff until deadline
-	var backoff netBackoff
-	for {
-		backoff.wait()
-
-		err = retryInterrupted(func() error {
-			n, err = writeFn()
-			return err
-		})
-		if err != iox.ErrWouldBlock {
-			backoff.done()
-			return n, err
-		}
-
-		if deadline.writeExpired() {
-			return n, ErrTimedOut
-		}
-	}
-}
-
-// adaptiveReadMsg performs an adaptive message read operation.
-// If no deadline is set, returns immediately (non-blocking).
-// If a deadline is set, retries with backoff until success or deadline exceeded.
-func adaptiveReadMsg(readFn func() (int, int, int, *UDPAddr, error), deadline *deadlineState) (int, int, int, *UDPAddr, error) {
-	var n, oobn, flags int
-	var addr *UDPAddr
-	var err error
-
-	err = retryInterrupted(func() error {
-		n, oobn, flags, addr, err = readFn()
-		return err
-	})
-	if err != iox.ErrWouldBlock {
-		return n, oobn, flags, addr, err
-	}
-
-	if !deadline.hasReadDeadline() {
-		return n, oobn, flags, addr, err
-	}
-
-	if deadline.readExpired() {
-		return 0, 0, 0, nil, ErrTimedOut
-	}
-
-	var backoff netBackoff
-	for {
-		backoff.wait()
-
-		err = retryInterrupted(func() error {
-			n, oobn, flags, addr, err = readFn()
-			return err
-		})
-		if err != iox.ErrWouldBlock {
-			backoff.done()
-			return n, oobn, flags, addr, err
-		}
-
-		if deadline.readExpired() {
-			return 0, 0, 0, nil, ErrTimedOut
-		}
-	}
-}
-
-// adaptiveWriteMsg performs an adaptive message write operation.
-// If no deadline is set, returns immediately (non-blocking).
-// If a deadline is set, retries with backoff until success or deadline exceeded.
-func adaptiveWriteMsg(writeFn func() (int, int, error), deadline *deadlineState) (int, int, error) {
-	var n, oobn int
-	var err error
-
-	err = retryInterrupted(func() error {
-		n, oobn, err = writeFn()
-		return err
-	})
-	if err != iox.ErrWouldBlock {
-		return n, oobn, err
-	}
-
-	if !deadline.hasWriteDeadline() {
-		return n, oobn, err
-	}
-
-	if deadline.writeExpired() {
-		return 0, 0, ErrTimedOut
-	}
-
-	var backoff netBackoff
-	for {
-		backoff.wait()
-
-		err = retryInterrupted(func() error {
-			n, oobn, err = writeFn()
-			return err
-		})
-		if err != iox.ErrWouldBlock {
-			backoff.done()
-			return n, oobn, err
-		}
-
-		if deadline.writeExpired() {
-			return 0, 0, ErrTimedOut
-		}
-	}
-}
-
-// adaptiveAccept performs an adaptive accept operation.
-// If no deadline is set, returns immediately (non-blocking).
-// If a deadline is set, retries with backoff until success or deadline exceeded.
-//
-// Parameters:
-//   - acceptFn: the underlying non-blocking accept function
-//   - deadlineNs: deadline as Unix nanoseconds (0 = no deadline)
-//
-// Returns:
-//   - result from acceptFn, or ErrTimedOut if deadline exceeded
-func adaptiveAccept[T any](acceptFn func() (T, error), deadlineNs int64) (T, error) {
-	var zero T
-
-	// First attempt (Strike) with EINTR retry
-	var result T
-	var err error
-	err = retryInterrupted(func() error {
-		result, err = acceptFn()
-		return err
-	})
+// adaptiveIO consults the deadline once per readiness miss. A connection
+// loads its current deadline. Accept keeps the deadline captured at entry.
+func adaptiveIO[T any](call func() (T, error), deadline func() int64) (T, error) {
+	result, err := retryInterrupted(call)
 	if err != iox.ErrWouldBlock {
 		return result, err
 	}
 
-	// No deadline set: return immediately (non-blocking contract)
-	if deadlineNs == 0 {
-		return zero, err
-	}
-
-	// Check if already expired
-	if time.Now().UnixNano() >= deadlineNs {
-		return zero, ErrTimedOut
-	}
-
-	// Adapt: retry with backoff until deadline
 	var backoff netBackoff
 	for {
+		if err := retryDeadline(deadline()); err != nil {
+			return result, err
+		}
 		backoff.wait()
-
-		err = retryInterrupted(func() error {
-			result, err = acceptFn()
-			return err
-		})
+		result, err = retryInterrupted(call)
 		if err != iox.ErrWouldBlock {
 			backoff.done()
 			return result, err
 		}
-
-		if time.Now().UnixNano() >= deadlineNs {
-			return zero, ErrTimedOut
-		}
 	}
+}
+
+func adaptiveRead(readFn func() (int, error), deadline *deadlineState) (int, error) {
+	return adaptiveIO(readFn, deadline.read.Load)
+}
+
+func adaptiveWrite(writeFn func() (int, error), deadline *deadlineState) (int, error) {
+	return adaptiveIO(writeFn, deadline.write.Load)
+}
+
+func adaptiveReadMsg(readFn func() (int, int, int, *UDPAddr, error), deadline *deadlineState) (int, int, int, *UDPAddr, error) {
+	var oobn, flags int
+	var addr *UDPAddr
+	n, err := adaptiveRead(func() (n int, err error) {
+		n, oobn, flags, addr, err = readFn()
+		return n, err
+	}, deadline)
+	return n, oobn, flags, addr, err
+}
+
+func adaptiveWriteMsg(writeFn func() (int, int, error), deadline *deadlineState) (int, int, error) {
+	var oobn int
+	n, err := adaptiveWrite(func() (n int, err error) {
+		n, oobn, err = writeFn()
+		return n, err
+	}, deadline)
+	return n, oobn, err
+}
+
+func adaptiveAccept[T any](acceptFn func() (T, error), deadlineNs int64) (T, error) {
+	return adaptiveIO(acceptFn, func() int64 { return deadlineNs })
 }
 
 // adaptiveConnect performs an adaptive connect operation.

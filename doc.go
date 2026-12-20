@@ -10,8 +10,10 @@
 //
 // By default, Read, Write, and Accept return [iox.ErrWouldBlock]
 // when the socket is not ready. Retry when it becomes readable or writable.
-// A connection deadline lets the call retry with backoff. If it still
-// would block when the deadline is checked, it returns [ErrTimedOut].
+// A read or write that would block checks the current connection deadline.
+// A future deadline enables retries with backoff. An expired deadline yields
+// [ErrTimedOut]. If you clear the deadline with time.Time{}, a pending call
+// returns [iox.ErrWouldBlock] the next time it would block.
 // A listener uses the deadline in effect when Accept starts.
 //
 // [DialTCP] and [DialSCTP] can return a connection and a nil error while
@@ -22,9 +24,10 @@
 // # Streams and datagrams
 //
 // Account for the count before handling the error. A short stream write
-// leaves only the unwritten suffix to send. With a nonempty buffer,
-// [TCPConn.Read] returns [io.EOF] after the last byte from a peer that has
-// finished sending. At that point [NetSocket.Read] returns zero and nil.
+// leaves only the unwritten suffix to send. On a stream, Read with an empty
+// buffer returns (0, nil) without consuming data. With a nonempty buffer,
+// [TCPConn.Read] reports [io.EOF] once the peer has finished sending and
+// its data has been drained. At that point [NetSocket.Read] returns (0, nil).
 //
 // [UDPConn.Read] consumes one datagram on success, even with an empty buffer.
 // Bytes that do not fit are discarded. With a nonempty buffer, zero and nil

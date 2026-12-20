@@ -7,12 +7,125 @@
 package sock_test
 
 import (
+	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/sock"
 )
+
+func TestUnixStreamEmptyRead(t *testing.T) {
+	pair, err := sock.UnixConnPair("unix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+	if n, err := pair[0].Write([]byte{'x'}); n != 1 || err != nil {
+		t.Fatalf("Write = (%d, %v)", n, err)
+	}
+	if err := pair[0].Shutdown(sock.SHUT_WR); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf [1]byte
+	c := pair[1]
+	// Ready data and EOF both win over an expired deadline.
+	c.SetReadDeadline(time.Unix(0, 0))
+	if n, err := c.Read(buf[:0]); n != 0 || err != nil {
+		t.Fatalf("empty read with queued data = (%d, %v)", n, err)
+	}
+	if n, err := c.Read(buf[:]); n != 1 || err != nil || buf[0] != 'x' {
+		t.Fatalf("queued byte = (%d, %v, %q)", n, err, buf)
+	}
+	if n, err := c.Read(nil); n != 0 || err != nil {
+		t.Fatalf("empty read after draining = (%d, %v)", n, err)
+	}
+	if n, err := c.Read(buf[:]); n != 0 || err != io.EOF {
+		t.Fatalf("drained stream = (%d, %v), want (0, EOF)", n, err)
+	}
+}
+
+func TestClearReadDeadlineDuringRetry(t *testing.T) {
+	c, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	var buf [1]byte
+	msgs := []sock.UDPMessage{{Buffers: [][]byte{buf[:]}}}
+	for _, tc := range []struct {
+		name string
+		read func() error
+	}{
+		{"Read", func() error { _, err := c.Read(buf[:]); return err }},
+		{"ReadMsgUDP", func() error { _, _, _, _, err := c.ReadMsgUDP(buf[:], nil); return err }},
+		{"RecvMessagesAdaptive", func() error { _, err := c.RecvMessagesAdaptive(msgs); return err }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkClearDeadline(t, c.SetReadDeadline, tc.read)
+		})
+	}
+}
+
+func TestClearWriteDeadlineDuringRetry(t *testing.T) {
+	pair, err := sock.UnixConnPair("unixgram")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pair[0].Close()
+	defer pair[1].Close()
+	c := pair[0]
+	if err := sock.SetSendBuffer(c.FD(), 4096); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, 2048)
+	write := func() error { _, err := c.Write(payload); return err }
+	// Leave the peer idle so the queue stays full across retries.
+	for range 32 {
+		if err := write(); err == iox.ErrWouldBlock {
+			checkClearDeadline(t, c.SetWriteDeadline, write)
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("failed to fill the send buffer")
+}
+
+func checkClearDeadline(t *testing.T, set func(time.Time) error, attempt func() error) {
+	t.Helper()
+	set(time.Unix(0, 0))
+	if err := attempt(); err != sock.ErrTimedOut {
+		t.Errorf("Unix epoch: got %v, want ErrTimedOut", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		set(time.Now().Add(time.Hour))
+		done := make(chan error, 1)
+		go func() { done <- attempt() }()
+		synctest.Wait() // The call must reach backoff before the clear.
+		select {
+		case err := <-done:
+			t.Fatalf("returned before clearing the deadline: %v", err)
+		default:
+		}
+		set(time.Time{})
+		select {
+		case err := <-done:
+			if err != iox.ErrWouldBlock {
+				t.Fatalf("after clearing deadline: got %v, want ErrWouldBlock", err)
+			}
+		case <-time.After(time.Second):
+			set(time.Now()) // End the stuck retry before closing the socket.
+			<-done
+			t.Fatal("kept retrying after the deadline was cleared")
+		}
+	})
+}
 
 // TestTCPConn_NonBlockingDefault verifies that TCPConn Read/Write
 // return iox.ErrWouldBlock immediately when no deadline is set.
@@ -84,6 +197,11 @@ func TestTCPListener_DeadlineTimeout(t *testing.T) {
 		t.Fatalf("ListenTCP4: %v", err)
 	}
 	defer listener.Close()
+
+	listener.SetDeadline(time.Unix(0, 0))
+	if conn, err := listener.Accept(); conn != nil || err != sock.ErrTimedOut {
+		t.Fatalf("Accept at Unix epoch = (%v, %v), want (nil, ErrTimedOut)", conn, err)
+	}
 
 	// Set a short deadline
 	deadline := time.Now().Add(50 * time.Millisecond)

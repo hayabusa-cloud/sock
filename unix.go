@@ -122,15 +122,15 @@ func (c *UnixConn) SetWriteDeadline(t time.Time) error {
 
 // Read reads data from the connection with adaptive I/O.
 // If no deadline is set, returns immediately with iox.ErrWouldBlock if not ready.
-// For stream sockets (SOCK_STREAM), returns io.EOF on connection close.
+// On a stream, an empty p returns (0, nil). A nonempty p lets Read
+// report io.EOF after the peer finishes sending and its data is drained.
 // For datagram and seqpacket sockets, an empty p discards one queued message.
 // Receiving an empty message returns (0, nil).
 func (c *UnixConn) Read(p []byte) (int, error) {
 	n, err := adaptiveRead(func() (int, error) {
 		return c.NetSocket.Read(p)
 	}, &c.deadline)
-	// Convert (0, nil) to (0, io.EOF) for stream protocols
-	if n == 0 && err == nil && c.Protocol() == UnderlyingProtocolStream {
+	if n == 0 && err == nil && len(p) != 0 && c.Protocol() == UnderlyingProtocolStream {
 		return 0, io.EOF
 	}
 	return n, err
@@ -210,11 +210,7 @@ type UnixListener struct {
 // SetDeadline sets the deadline for Accept operations.
 // A zero value disables the deadline (pure non-blocking mode).
 func (l *UnixListener) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		l.deadline.Store(0)
-	} else {
-		l.deadline.Store(t.UnixNano())
-	}
+	l.deadline.Store(deadlineNanos(t))
 	return nil
 }
 

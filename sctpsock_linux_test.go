@@ -69,6 +69,9 @@ func transferSCTPByte(t *testing.T, w io.Writer, r io.Reader, want byte) {
 		t.Fatalf("Write(%q) = %d, %v", want, n, err)
 	}
 	var buf [1]byte
+	if n, err := r.Read(nil); n != 0 || err != nil {
+		t.Fatalf("Read(nil) = (%d, %v), want (0, nil)", n, err)
+	}
 	if n, err := r.Read(buf[:]); n != 1 || err != nil || buf[0] != want {
 		t.Fatalf("Read after Write(%q) = %q, %d, %v", want, buf[:], n, err)
 	}

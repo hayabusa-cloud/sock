@@ -92,10 +92,13 @@ func (c *TCPConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+// Read reads from the stream. An empty p returns (0, nil).
+// With a nonempty p, Read reports io.EOF once the peer's data is drained
+// and the peer has finished sending.
 func (c *TCPConn) Read(p []byte) (int, error) {
 	n, err := adaptiveRead(func() (int, error) { return c.fd.Read(p) }, &c.deadline)
-	if n == 0 && err == nil {
-		return 0, io.EOF // Stream closed
+	if n == 0 && err == nil && len(p) != 0 {
+		return 0, io.EOF
 	}
 	return n, err
 }
@@ -136,11 +139,7 @@ type TCPListener struct {
 }
 
 func (l *TCPListener) SetDeadline(t time.Time) error {
-	if t.IsZero() {
-		l.deadline.Store(0)
-	} else {
-		l.deadline.Store(t.UnixNano())
-	}
+	l.deadline.Store(deadlineNanos(t))
 	return nil
 }
 

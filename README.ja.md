@@ -95,7 +95,9 @@ fmt.Println(n, received.String(), err)
 
 接続時のタイムアウトはハンドシェイクに適用されます。その後、この例では接続の受け入れ、書き込み、読み取りの期限に同じ絶対時刻を指定しています。`Accept` は呼び出し開始時点の期限を使います。受け入れた各接続の期限は個別に設定します。
 
-要求の終わりを EOF で示す場合は、送信後に `Shutdown(sock.SHUT_WR)` を呼び出します。相手は `iox.CopyPolicy` で EOF まで読み取った後も応答を送れます。相手が送信を終え、届いたデータをすべて読み取った後に、長さが正のバッファで読み取ると、`TCPConn` は `(0, io.EOF)` を、基になる `NetSocket` や `FD()` は `(0, nil)` を返します。[TCP の例](examples/tcp_test.go)
+要求の終わりを EOF で示す場合は、送信後に `Shutdown(sock.SHUT_WR)` を呼び出します。相手は `iox.CopyPolicy` で EOF まで読み取った後も応答を送れます。
+
+EOF を検出するには、長さが正のバッファを使います。相手が送信を終え、届いたデータをすべて読み取ると、`TCPConn.Read` は `(0, io.EOF)` を返します。基になる `NetSocket` と `FD()` は `(0, nil)` を返します。長さがゼロのバッファを渡すと、`TCPConn.Read` は常に `(0, nil)` を返し、受信キューのデータはそのまま残ります。[TCP の例](examples/tcp_test.go)
 
 ### 接続処理中の動作
 
@@ -111,7 +113,7 @@ fmt.Println(n, received.String(), err)
 期限が未設定でソケットの準備が整っていない場合、`Read`、`Write`、`Accept` は `iox.ErrWouldBlock` を返します。まず転送済みの分を処理し、その後で待つかどうかを決めます。たとえば `"ping"` のうち `"pi"` まで書き込めた場合、次に送るのは `"ng"` だけです。エラー値が `nil` ならすぐに続け、`iox.ErrWouldBlock` なら書き込み可能になるまで待ちます。
 
 - **イベントループ。** 読み取り可能になったら読み取りや接続の受け入れを、書き込み可能になったら書き込みを再試行します。ポーリングする場合は、操作が進まないときに `iox.Backoff.Wait`、進んだときに `Reset` を呼びます。[接続を受け入れるループ](examples/event_loop_test.go)では、接続ごとにハンドラーを割り当て、終了時にすべてのハンドラーが処理を終えるまで待ちます。
-- **期限。** `SetReadDeadline` と `SetWriteDeadline` はそれぞれ一方向の再試行を有効にします。接続の `SetDeadline` は両方向の期限を設定します。操作がまだブロックする状態で期限切れを検出すると、呼び出しは `sock.ErrTimedOut` を返します。期限を解除するには `time.Time{}` を渡します。
+- **期限。** `SetReadDeadline` と `SetWriteDeadline` はそれぞれ一方向の再試行を有効にします。接続の `SetDeadline` は両方向の期限を設定します。すぐに読み書きできない場合は、その都度、現在の期限を確認します。期限が切れていれば `sock.ErrTimedOut` を返します。`time.Time{}` で期限を解除すると、次の試行でも読み書きできなければ `iox.ErrWouldBlock` を返します。
 
 Strike–Spin–Adapt モデルでは、`sock` はまず `zcall` 経由でノンブロッキングのシステムコールを実行します（Strike）。ソケットの準備が整うかどうかはカーネルや通信相手に依存するため、期限付きの再試行ではバックオフに従ってスリープします（Adapt）。Spin はローカルな競合に対して使う段階です。
 
