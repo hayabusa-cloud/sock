@@ -47,6 +47,10 @@ classifier surface and helper/policy layers above bare socket syscalls.
   `iox.Backoff` or readiness/CQE waiting, while `sock` keeps its own adaptive
   backoff internal
 
+Socket retries use `netBackoff.wait()` for a full jittered tier to avoid early
+CPU wakeups. The dial timeout determines whether to start another wait.
+After each wait, check the original handshake before reporting timeout.
+
 ## Review Focus
 
 Only report issues that are:

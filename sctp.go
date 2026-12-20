@@ -25,6 +25,7 @@ package sock
 import (
 	"io"
 	"net"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -249,6 +250,52 @@ func (l *SCTPListener) AcceptSocket() (Socket, error) {
 //go:nosplit
 func (l *SCTPListener) Addr() Addr { return l.laddr }
 
+func (s *SCTPSocket) dial(sa Sockaddr, timeout time.Duration) error {
+	return waitConnect(s.Connect(sa), timeout, s.connectStatus)
+}
+
+// Repeating connect after a refusal can start a new SCTP association.
+// Sample readiness without waiting. A refusal can signal POLLERR alone.
+func (s *SCTPSocket) connectStatus() error {
+	pfd := struct {
+		fd      int32
+		events  int16
+		revents int16
+	}{fd: s.fd.Raw(), events: POLLOUT}
+	var zero zcall.Timespec
+	err := retryInterrupted(func() error {
+		n, errno := zcall.Syscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(&pfd)), 1,
+			uintptr(unsafe.Pointer(&zero)), 0, 0, 0)
+		runtime.KeepAlive(&pfd)
+		runtime.KeepAlive(&zero)
+		return sctpPollResult(n == 1, errno, pfd.revents)
+	})
+	if err != nil {
+		return err
+	}
+	if err := GetSocketError(s.fd); err != nil {
+		return err
+	}
+	if pfd.revents&POLLOUT == 0 {
+		return ErrNotConnected
+	}
+	return nil
+}
+
+// Only a valid event permits reading SO_ERROR, which consumes the pending error.
+func sctpPollResult(ready bool, errno uintptr, revents int16) error {
+	if errno != 0 {
+		return errFromErrno(errno)
+	}
+	if !ready {
+		return ErrInProgress
+	}
+	if revents&POLLNVAL != 0 {
+		return ErrClosed
+	}
+	return nil
+}
+
 // SCTPDialer provides SCTP connection with configurable timeout.
 // By default (zero Timeout), Dial is non-blocking and returns immediately.
 // When Timeout is set, Dial retries with backoff until connected or timeout exceeded.
@@ -281,7 +328,7 @@ func (d *SCTPDialer) Dial4(laddr, raddr *SCTPAddr) (*SCTPConn, error) {
 		}
 	}
 	sa := sctpAddrToSockaddr4(raddr)
-	err = adaptiveConnect(sock.NetSocket, sa, d.Timeout)
+	err = sock.dial(sa, d.Timeout)
 	if err != nil {
 		sock.Close()
 		return nil, err
@@ -316,7 +363,7 @@ func (d *SCTPDialer) Dial6(laddr, raddr *SCTPAddr) (*SCTPConn, error) {
 		}
 	}
 	sa := sctpAddrToSockaddr6(raddr)
-	err = adaptiveConnect(sock.NetSocket, sa, d.Timeout)
+	err = sock.dial(sa, d.Timeout)
 	if err != nil {
 		sock.Close()
 		return nil, err

@@ -6,6 +6,14 @@ Use `code.hybscloud.com/sock` with Go 1.27+ for [nonblocking sockets](README.md#
 - [Count bytes or messages](agents/transfer.md). Account for the returned count before handling the error. Resume a short stream write at the first unwritten byte. An empty UDP datagram counts as one message.
 - [Connect and share descriptors](agents/descriptors.md). `DialTCP4` can return a connection while the handshake is pending. Set a positive `TCPDialer.Timeout` to wait. Keep a socket open until all uses of its borrowed `FD()` finish. An ordinary io_uring accept gives the caller a new descriptor to close.
 
+## The three-tier progress model
+
+- **Strike** makes one nonblocking attempt through `zcall`.
+- **Spin** uses `spin.Pause` for short local contention when another CPU core can release a resource.
+- **Adapt** waits for external progress, such as a kernel event or data from a peer.
+
+Socket readiness depends on the kernel or a peer, so retries go straight from **Strike** to **Adapt**. With deadlines unset, wait for a readiness event or [poll with `iox.Backoff.Wait()`](agents/readiness.md#backoff). With a deadline, `sock` handles the wait.
+
 ## The `iox.Outcome` lattice
 
 ```text
