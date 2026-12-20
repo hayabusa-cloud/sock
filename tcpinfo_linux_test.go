@@ -7,6 +7,7 @@
 package sock_test
 
 import (
+	"math"
 	"net"
 	"testing"
 	"unsafe"
@@ -15,11 +16,64 @@ import (
 	"code.hybscloud.com/sock"
 )
 
+func TestTCPNotsentLowatUnsigned(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func() (*sock.TCPSocket, error)
+	}{
+		{"tcp4", sock.NewTCPSocket4},
+		{"tcp6", sock.NewTCPSocket6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := tc.open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+
+			for _, want := range []int{math.MaxInt32, 1 << 31, math.MaxUint32, 0} {
+				if err := sock.SetTCPNotsentLowat(s.FD(), want); err != nil {
+					t.Fatalf("SetTCPNotsentLowat(%d): %v", want, err)
+				}
+				if got, err := sock.GetTCPNotsentLowat(s.FD()); err != nil || got != want {
+					t.Errorf("GetTCPNotsentLowat = (%d, %v), want (%d, nil)", got, err, want)
+				}
+			}
+		})
+	}
+}
+
 func TestTCPInfoStructSize(t *testing.T) {
 	var info sock.TCPInfo
 	size := unsafe.Sizeof(info)
 	if size != sock.SizeofTCPInfo {
 		t.Errorf("TCPInfo size mismatch: got %d, want %d", size, sock.SizeofTCPInfo)
+	}
+	if got := unsafe.Offsetof(info.ReceivedCE); got != 248 {
+		t.Errorf("ReceivedCE offset = %d, want 248", got)
+	}
+	if got := unsafe.Offsetof(info.ECNBits); got != 276 {
+		t.Errorf("ECNBits offset = %d, want 276", got)
+	}
+}
+
+func TestTCPInfoECNLayouts(t *testing.T) {
+	// The same word can report a failure on Linux 6.18 or an ECN mode on 7.0.
+	info := sock.TCPInfo{ECNBits: 1}
+	if fail, seen := info.SplitAccECN(); fail != 1 || seen != 0 {
+		t.Errorf("SplitAccECN = (%d, %d), want (1, 0)", fail, seen)
+	}
+	if mode, seen, fail, opts := info.PackedECN(); mode != 1 || seen != 0 || fail != 0 || opts != 0 {
+		t.Errorf("PackedECN = (%d, %d, %d, %#x), want (1, 0, 0, 0)", mode, seen, fail, opts)
+	}
+
+	info.ECNBits = 0x00010003
+	if fail, seen := info.SplitAccECN(); fail != 3 || seen != 1 {
+		t.Errorf("SplitAccECN = (%d, %d), want (3, 1)", fail, seen)
+	}
+	info.ECNBits = 0xabcdef36
+	if mode, seen, fail, opts := info.PackedECN(); mode != 2 || seen != 1 || fail != 3 || opts != 0xabcdef {
+		t.Errorf("PackedECN = (%d, %d, %d, %#x), want (2, 1, 3, 0xabcdef)", mode, seen, fail, opts)
 	}
 }
 
@@ -109,11 +163,14 @@ func TestGetTCPInfoInto(t *testing.T) {
 	// Create iofd.FD from the file descriptor
 	fd := iofd.NewFD(int(file.Fd()))
 
-	// Get TCP info into existing struct (zero-allocation path)
 	var info sock.TCPInfo
-	err = sock.GetTCPInfoInto(&fd, &info)
-	if err != nil {
-		t.Fatalf("GetTCPInfoInto failed: %v", err)
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := sock.GetTCPInfoInto(&fd, &info); err != nil {
+			t.Fatalf("GetTCPInfoInto failed: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("GetTCPInfoInto allocated %v times per call, want 0", allocs)
 	}
 
 	// Check that we got an established connection

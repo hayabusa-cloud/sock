@@ -13,9 +13,7 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// TCPInfo contains detailed information about a TCP connection.
-// This structure matches the Linux kernel's struct tcp_info (uapi/linux/tcp.h).
-// All fields are in host byte order.
+// TCPInfo holds the first 280 bytes of Linux TCP_INFO in host byte order.
 type TCPInfo struct {
 	State           uint8 // TCP state (e.g., TCP_ESTABLISHED)
 	CAState         uint8 // Congestion avoidance state
@@ -96,19 +94,21 @@ type TCPInfo struct {
 	TotalRTOTime       uint32 // Time in RTO recovery (msec)
 	ReceivedCE         uint32 // CE marks received
 
-	// Accurate ECN byte counters (kernel 6.x+)
+	// Accurate ECN byte counters
 	DeliveredE1Bytes uint32
 	DeliveredE0Bytes uint32
 	DeliveredCEBytes uint32
 	ReceivedE1Bytes  uint32
 	ReceivedE0Bytes  uint32
 	ReceivedCEBytes  uint32
-	AccECNFailMode   uint16
-	AccECNOptSeen    uint16
+
+	// ECNBits preserves the raw word at offset 276. Both layouts have the
+	// same size. Choose [TCPInfo.SplitAccECN] or [TCPInfo.PackedECN] based
+	// on the kernel that produced the snapshot.
+	ECNBits uint32
 }
 
-// SizeofTCPInfo is the size of the TCPInfo structure.
-// This matches the Linux kernel's struct tcp_info (kernel 6.12+).
+// SizeofTCPInfo is the size of [TCPInfo] in bytes.
 const SizeofTCPInfo = 280
 
 // TCP states from Linux kernel.
@@ -186,26 +186,30 @@ func (info *TCPInfo) HasECN() bool {
 	return (info.Options & TCPI_OPT_ECN) != 0
 }
 
-// GetTCPInfo retrieves TCP connection information.
-// This is a zero-allocation call that reads the kernel's tcp_info structure.
+// SplitAccECN returns the Accurate ECN failure mode and option status
+// from the two 16-bit fields used by Linux 6.18 and 6.19.
+func (info *TCPInfo) SplitAccECN() (failMode, optSeen uint16) {
+	return uint16(info.ECNBits), uint16(info.ECNBits >> 16)
+}
+
+// PackedECN decodes the layout introduced in Linux 7.0. It returns the ECN
+// mode, Accurate ECN option status, failure mode and additional option flags.
+func (info *TCPInfo) PackedECN() (mode, optSeen, failMode uint8, options2 uint32) {
+	w := info.ECNBits
+	return uint8(w & 3), uint8(w >> 2 & 3), uint8(w >> 4 & 15), w >> 8
+}
+
+// GetTCPInfo returns a newly allocated TCP snapshot for fd.
+// Use [GetTCPInfoInto] to reuse storage across calls.
 func GetTCPInfo(fd *iofd.FD) (*TCPInfo, error) {
 	var info TCPInfo
-	infoLen := uint32(SizeofTCPInfo)
-	errno := zcall.Getsockopt(
-		uintptr(fd.Raw()),
-		uintptr(SOL_TCP),
-		uintptr(TCP_INFO),
-		unsafe.Pointer(&info),
-		unsafe.Pointer(&infoLen),
-	)
-	if errno != 0 {
-		return nil, errFromErrno(errno)
+	if err := GetTCPInfoInto(fd, &info); err != nil {
+		return nil, err
 	}
 	return &info, nil
 }
 
-// GetTCPInfoInto retrieves TCP connection information into an existing TCPInfo.
-// This avoids allocation when called repeatedly.
+// GetTCPInfoInto reads a TCP snapshot for fd into caller-provided storage.
 func GetTCPInfoInto(fd *iofd.FD, info *TCPInfo) error {
 	infoLen := uint32(SizeofTCPInfo)
 	errno := zcall.Getsockopt(

@@ -109,16 +109,16 @@ func GetTCPUserTimeout(fd *iofd.FD) (int, error) {
 	return getSockoptInt(fd, SOL_TCP, TCP_USER_TIMEOUT)
 }
 
-// SetTCPNotsentLowat sets the TCP_NOTSENT_LOWAT socket option.
-// This sets the threshold in bytes for the amount of unsent data
-// in the socket write buffer before the socket becomes writable.
+// SetTCPNotsentLowat sets the unsigned 32-bit threshold for unsent bytes
+// in the TCP write queue. Zero selects the system default.
 func SetTCPNotsentLowat(fd *iofd.FD, bytes int) error {
 	return setSockoptInt(fd, SOL_TCP, TCP_NOTSENT_LOWAT, bytes)
 }
 
-// GetTCPNotsentLowat returns the current TCP_NOTSENT_LOWAT setting.
+// GetTCPNotsentLowat returns the socket's unsigned TCP_NOTSENT_LOWAT setting in bytes.
 func GetTCPNotsentLowat(fd *iofd.FD) (int, error) {
-	return getSockoptInt(fd, SOL_TCP, TCP_NOTSENT_LOWAT)
+	v, err := getSockoptInt(fd, SOL_TCP, TCP_NOTSENT_LOWAT)
+	return int(uint32(v)), err
 }
 
 // SetUDPSegment sets the UDP_SEGMENT socket option for UDP GSO.

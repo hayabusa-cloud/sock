@@ -204,6 +204,8 @@ fmt.Println(string(buf[:n]), err)
 
 オプション設定関数にはソケットの `FD()` を渡し、エラーをその都度確認します。`SO_ZEROCOPY` を有効にするだけでは通常の書き込みは変わりません。送信時に `MSG_ZEROCOPY` も指定する必要があります。
 
+TCP の状態を繰り返し取得する場合は、`GetTCPInfoInto` で同じ `TCPInfo` を再利用できます。`ECNBits` のデコードには、Linux 6.18 と 6.19 の形式では `SplitAccECN` を、Linux 7.0 で導入された形式では `PackedECN` を使います。
+
 ## 対応プラットフォーム
 
 | プラットフォーム | 対応状況 |
