@@ -12,11 +12,11 @@ Run `go test -count=1 -timeout=120s -v ./examples` from the module root on Linux
 
 ## Stream copies
 
-Choose `iox.CopyNPolicy` for an exact count and `iox.CopyPolicy` for a stream ending at EOF. The examples use `iox.YieldPolicy{}` and set [deadlines](../agents/readiness.md) on the sockets. The socket handles readiness waits before a result reaches the copy policy.
+Choose `iox.CopyNPolicy` for an exact count and `iox.CopyPolicy` for a stream ending at EOF. The examples use `iox.YieldPolicy{}` and set [deadlines](../agents/readiness.md) on the sockets. The socket handles readiness waits first. If `iox.ErrWouldBlock` reaches `YieldPolicy{}`, it calls `runtime.Gosched()` and retries. In a readiness loop, retain any [unwritten bytes](#partial-writes) and yield control to the loop instead.
 
 ## `uring` handoff
 
-[TestFDExtractionForUring](event_loop_test.go) identifies the descriptors without submitting I/O. For a TCP listener `ln` and an initialized `*uring.Uring` from `code.hybscloud.com/uring`, prepare an ordinary accept with the listening descriptor.
+[TestFDExtractionForUring](event_loop_test.go) identifies the descriptors without submitting I/O. With `code.hybscloud.com/uring`, queue an ordinary accept on TCP listener `ln` after `ring.Start()` succeeds. For the default single-issuer ring, call `runtime.LockOSThread()` before `Start` and keep the owner on that thread through `Stop`.
 
 ```go
 listenerFD := ln.FD().Raw()
@@ -25,7 +25,14 @@ if err := ring.Accept(uring.ForFD(listenerFD)); err != nil {
 }
 ```
 
-Keep the listener open through completion. Match the completion to the accept and check `cqe.Err()`. On success, `cqe.Res` is the new connection descriptor. Use it for `RECV` and `SEND`, then close it after those operations finish. A readiness notification from epoll lets you retry `Accept`.
+| Result | Caller action |
+|---|---|
+| `ring.Accept` returns `iox.ErrWouldBlock` | The submission queue had no room. Make space, then retry the submission. |
+| `ring.Accept` returns `nil` | One accept is queued. Keep `ln` open. Call `ring.Wait(cqes)` with a nonempty slice to flush submissions. |
+| `Wait` returns `(0, iox.ErrWouldBlock)` | Poll again for the original accept. Resubmitting would queue another accept. |
+| `Wait` returns completions | Process `cqes[:n]` before handling the wait error. Match the accept and check `cqe.Err()`. |
+
+On success, `cqe.Res` is the new connection descriptor. Use it for `RECV` and `SEND`, then close it after those operations finish. An epoll readiness notification lets you retry `ln.Accept()`.
 
 ## Historical context
 
@@ -41,7 +48,7 @@ Each I/O call has a result and one of four outcomes.
 Outcome = { OK, WouldBlock, More, Failure }
 ```
 
-`iox.Classify(err)` describes one call. `OK` can mean a short stream write or a complete datagram. On `Failure`, handle the original error. Use `iox.IsSemantic`, `iox.IsNonFailure` or `iox.IsProgress` to test the error. Only the count tells you how many bytes moved.
+`iox.Classify(err)` describes one call. `OK` can mean a short stream write or a complete datagram. On `Failure`, handle the original error. Use `iox.IsSemantic`, `iox.IsNonFailure` or `iox.IsProgress` to test the error. Use the count to measure bytes or message entries according to the operation.
 
 - `WouldBlock` means further progress requires readiness. If a read returns `(2, ErrWouldBlock)`, consume the two bytes before waiting to retry.
 - `More` means the operation remains active. On `(0, ErrMore)`, keep observing the same operation.
@@ -92,17 +99,21 @@ If a destination accepts two bytes of `hello` and returns `ErrWouldBlock`, the g
 - With `PolicyRetry`, the loop keeps `llo`, calls `Yield`, and retries that suffix. The destination may still be full.
 - With `PolicyReturn`, the loop tries to rewind the source by three bytes. A successful seek leaves `llo` available for the caller. A socket source cannot seek, so the copy returns `(2, iox.ErrNoSeeker)`. A failed seek on a seekable source returns the seek error.
 
+With a non-nil policy, the generic loop continues after a positive short write with `nil` error. A write of `(0, nil)` yields `io.ErrShortWrite` when bytes remain. The generic `Copy` loop reports `io.ErrShortWrite` for either short write.
+
+A wrapped semantic error skips the policy callbacks. The generic loop still tries to rewind after a partial write when `iox.IsSemantic(err)` holds.
+
 When `CopyPolicy` delegates to `WriterTo` or `ReaderFrom`, that method owns recovery of any unwritten bytes.
 
 ### Summary of the `iox` effect system
 
-This diagram describes the decision at one call. An ordinary result needs no policy callback. The enclosing copy may still have more bytes to transfer.
+The diagram separates the outcome of one call from the policy decision. Only an exact sentinel with work remaining reaches a handler. Other results follow the copy loop's count and error rules.
 
 ```
   I/O call
     │
     ▼
-  Classify ──► Outcome ∈ {OK, WouldBlock, More, Failure}
+  Result ────► Outcome ∈ {OK, WouldBlock, More, Failure}
                  │
             ┌────┴────┐
          ordinary   semantic (effect)
