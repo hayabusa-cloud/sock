@@ -1,10 +1,10 @@
 # sock
 
-Use `code.hybscloud.com/sock` with Go 1.27+ for [nonblocking sockets](README.md#overview). Decide who waits for readiness and who owns each descriptor.
+Use [`code.hybscloud.com/sock`](README.md#overview) for nonblocking sockets with Go 1.27+. The caller owns the event loop and the lifetime of each socket.
 
-- [Choose a wait strategy](agents/readiness.md). Leave deadlines unset for an event loop. On `iox.ErrWouldBlock`, retry when ready. Set a deadline to let the connection or listener retry with backoff.
-- [Count bytes or messages](agents/transfer.md). Account for the returned count before handling the error. Resume a short stream write at the first unwritten byte. An empty UDP datagram counts as one message.
-- [Connect and share descriptors](agents/descriptors.md). `DialTCP4` can return a connection while the handshake is pending. Set a positive `TCPDialer.Timeout` to wait. Keep a socket open until all uses of its borrowed `FD()` finish. An ordinary io_uring accept gives the caller a new descriptor to close.
+- [Connect and share descriptors](agents/descriptors.md). `DialTCP4` can return a connection before the handshake finishes. Use a positive `TCPDialer.Timeout` to wait. Keep the socket open through the last use of its borrowed `FD()`.
+- [Choose who waits](agents/readiness.md). Leave deadlines unset in a readiness loop. Set a deadline to let `Read`, `Write` or `Accept` retry internally. [Linux UDP batches](agents/readiness.md#socket-retries) have separate methods for each strategy.
+- [Count bytes or messages](agents/transfer.md). Account for progress before handling the error. Resume a stream write at the first unwritten byte. Even `Read(nil)` can consume a UDP datagram. Use the [connection's `Connect` method](agents/transfer.md#change-a-datagram-peer) to keep `RemoteAddr()` current.
 
 ## The three-tier progress model
 
@@ -12,7 +12,7 @@ Use `code.hybscloud.com/sock` with Go 1.27+ for [nonblocking sockets](README.md#
 - **Spin** uses `spin.Pause` for short local contention when another CPU core can release a resource.
 - **Adapt** waits for external progress, such as a kernel event or data from a peer.
 
-Socket readiness depends on the kernel or a peer, so retries go straight from **Strike** to **Adapt**. With deadlines unset, wait for a readiness event or [poll with `iox.Backoff.Wait()`](agents/readiness.md#backoff). With a deadline, `sock` handles the wait.
+Socket readiness depends on the kernel or a peer. Go straight from **Strike** to **Adapt**. Wait for a readiness event, [poll with `iox.Backoff`](agents/readiness.md#backoff) or let a deadline-aware method wait.
 
 ## The `iox.Outcome` lattice
 
@@ -30,10 +30,26 @@ ErrWouldBlock   ErrMore
 
 ## The `iox` effect system
 
-A copy policy can return either signal to the caller or call `Yield` and resume the suspended operation. The policy handles exact sentinels. See [the `iox` effect system](examples/AGENTS.md#the-iox-effect-system) for the algebra, dispatch diagram and partial-write recovery.
+While work remains, a copy policy handles exact sentinels. It can return the signal or call `Yield` and retry. A partial write may require recovery first. See [the `iox` effect system](examples/AGENTS.md#the-iox-effect-system) for the algebra, dispatch diagram and partial-write recovery.
 
-For a resumable handler above the socket, `iox` classifies the I/O result, `kont` represents suspended work, `tempo` tracks what earlier events still require, `cove` checks the current context and `takt` drives the next step. `sess` describes the exchange between peers.
+For resumable work above a socket, choose the roles the operation needs.
+
+- Use `iox` to classify the outcome independently of the count.
+- Use `kont` to resume a suspended computation at most once.
+- Use `tempo` to track what earlier events still require.
+- Use `cove` to recheck contextual requirements on resumption.
+- Use `takt` to route completions to the work waiting for them.
+- Use `sess` to specify the order of actions between peers.
+
+For complex code tasks, use [Koto](https://code.hybscloud.com/Koto) to lift the specification, design and reduce the solution, prove essential properties and compile the supported parts to Go with `code.hybscloud.com`.
 
 ## Check the examples
 
-Run `go test -count=1 -timeout=120s -run '^Example' -v .` on Linux from the module root. See the [loopback examples](examples/AGENTS.md) for complete exchanges and [contributor guidance](.github/instructions/copilot.instructions.md) for package review.
+Run these checks from the module root on Linux.
+
+```sh
+go test -count=1 -timeout=120s -run '^ExampleUDPConn_Read$' -v .
+go test -count=1 -timeout=120s -v ./examples
+```
+
+The [UDP example](example_linux_test.go) checks `0 true` for an empty queue and `0 <nil>` for an empty datagram. The [loopback examples](examples/AGENTS.md) exercise complete exchanges. For package review, see the [contributor guidance](.github/instructions/copilot.instructions.md).

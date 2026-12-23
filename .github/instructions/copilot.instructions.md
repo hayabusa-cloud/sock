@@ -2,7 +2,8 @@
 
 ## Repository Context
 
-This is `sock`, a zero-allocation socket library for Go built on:
+`sock` provides nonblocking socket I/O for Go with zero-allocation address encoding. It uses three packages.
+
 - `zcall`: Zero-overhead syscalls (raw assembly, no runtime hooks)
 - `iofd`: File descriptor abstractions
 - `iox`: Non-blocking I/O semantics (ErrWouldBlock, ErrMore)
@@ -22,7 +23,7 @@ ErrWouldBlock ErrMore
 - `nil`: completion for this call
 - `ErrWouldBlock` means further progress requires readiness.
 - `ErrMore` means the operation remains active, even when the count is zero.
-- other error: real failure
+- Other errors classify as `iox.OutcomeFailure`. Interpret `io.EOF` and `ErrInProgress` according to the operation.
 
 Review by this algebra:
 
@@ -30,14 +31,9 @@ Review by this algebra:
 - `(n > 0, ErrMore)` and `(n > 0, ErrWouldBlock)` can be valid
 - preserve semantic sentinels across layers; do not wrap or collapse them into generic failure
 
-In `sock`, the default surface is pure non-blocking: direct read/write/message
-I/O with no deadline returns `ErrWouldBlock` when readiness is absent.
-Connect keeps `ErrInProgress` distinct, while Linux AF_UNIX may also surface
-pending as `iox.ErrWouldBlock`. Deadlines activate internal adaptive retry and
-may surface `ErrTimedOut` instead.
-Most direct `sock` methods therefore surface `ErrWouldBlock` / `ErrInProgress`
-more often than `ErrMore`; treat `ErrMore` as part of the shared `iox`
-classifier surface and helper/policy layers above bare socket syscalls.
+Without a deadline, a read, write or accept that would block returns `iox.ErrWouldBlock`. Deadline-aware methods retry internally and can return `ErrTimedOut`. Direct UDP batches stay nonblocking. Ordinary socket calls leave `ErrMore` to higher layers.
+
+A pending INET connect returns `ErrInProgress` from `NetSocket.Connect`. On Linux, a full AF_UNIX accept queue can return `iox.ErrWouldBlock` before the attempt is queued.
 
 ## Three-Tier Progress Model
 
@@ -92,11 +88,8 @@ unsafe.Add(ptr, offset)       // Go 1.17+ idiom
 ```
 
 ### Atomic FD Operations
-```go
-// Idempotent close pattern - intentional
-raw := atomic.SwapInt32(&fd.fd, -1)
-if raw < 0 { return nil }
-```
+
+`NetSocket.Close` delegates to `iofd.FD.Close`. It atomically swaps the descriptor number to -1. Repeated closes on the same variable are harmless. The owner still has to wait for all descriptor users before closing.
 
 ## Before Review
 
@@ -116,17 +109,10 @@ if raw < 0 { return nil }
 ## Linux Socket Internals
 
 ### Non-Blocking INET/TCP Connect Flow
-```
-connect() → EINPROGRESS (async start)
-   ↓
-poll/epoll waits for POLLOUT
-   ↓
-Second connect() OR getsockopt(SO_ERROR)
-   ↓
-Returns: 0 (success), EISCONN (already connected), or actual error
-```
 
-**Kernel behavior (af_inet.c)**: Second connect() on TCP_CLOSE calls `sock_error()` which atomically returns AND clears `sk_err`. The SO_ERROR path is effectively dead code.
+- A TCP dialer can check the pending attempt with a second `connect()`. On Linux, the `TCP_CLOSE` path in `af_inet.c` calls `sock_error()`, which returns and clears `sk_err`. Preserve that error.
+- A caller monitoring readiness can instead check `SO_ERROR` after writability or an error event. Reading it clears the pending error.
+- The Linux SCTP dialer polls the original attempt and checks `SO_ERROR`. A refusal can signal `POLLERR` alone. Repeating `connect()` can start a new association.
 
 On Linux, `DialUnix` returns `(nil, iox.ErrWouldBlock)` when a stream or
 sequenced-packet listener's accept queue is full. Retry the dial after the
