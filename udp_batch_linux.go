@@ -15,7 +15,8 @@ import (
 // UDPMessage describes one entry in a UDP send or receive batch.
 type UDPMessage struct {
 	// Addr is the destination on send and the source on receive.
-	// A nil destination uses the connected peer.
+	// A nil destination uses the connected peer. An explicit destination
+	// applies only to this entry and leaves the connected peer unchanged.
 	Addr *UDPAddr
 
 	// Buffers holds successive parts of one payload. With no buffers, a

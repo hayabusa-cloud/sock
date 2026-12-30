@@ -43,8 +43,9 @@ var (
 	// The remote end closed the connection unexpectedly.
 	ErrConnectionReset = errors.New("sock: connection reset")
 
-	// ErrNotConnected indicates the socket is not connected (ENOTCONN, EDESTADDRREQ).
-	// Returned when calling Read/Write on an unconnected socket without an address.
+	// ErrNotConnected indicates a missing connection or destination
+	// (ENOTCONN, EDESTADDRREQ). For example, a UDP send needs either
+	// an explicit destination or a connected peer.
 	ErrNotConnected = errors.New("sock: not connected")
 
 	// ErrTimedOut indicates the operation exceeded its deadline (ETIMEDOUT).

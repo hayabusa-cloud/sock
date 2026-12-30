@@ -9211,41 +9211,6 @@ func TestRawConn_WriteClosedFD(t *testing.T) {
 	}
 }
 
-func TestWriteMsgUDP_IPv6Addr(t *testing.T) {
-	sock, err := NewUDPSocket6()
-	if err != nil {
-		t.Fatalf("NewUDPSocket6: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv6loopback, Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr6(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	_, _, err = conn.WriteMsgUDP([]byte("hello"), nil, &UDPAddr{IP: net.IPv6loopback, Port: 9999})
-	_ = err
-}
-
-func TestWriteMsgUDP_NilAddr(t *testing.T) {
-	sock, err := NewUDPSocket4()
-	if err != nil {
-		t.Fatalf("NewUDPSocket4: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr4(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	// Nil addr - sendmsg without destination (will fail on unconnected socket)
-	_, _, err = conn.WriteMsgUDP([]byte("hello"), nil, nil)
-	_ = err
-}
-
 func TestWriteMsgUDP_ClosedFD(t *testing.T) {
 	sock, err := NewUDPSocket4()
 	if err != nil {
@@ -9258,24 +9223,6 @@ func TestWriteMsgUDP_ClosedFD(t *testing.T) {
 	if err != ErrClosed {
 		t.Errorf("expected ErrClosed, got %v", err)
 	}
-}
-
-func TestWriteMsgUDP_EmptyBuffer(t *testing.T) {
-	sock, err := NewUDPSocket4()
-	if err != nil {
-		t.Fatalf("NewUDPSocket4: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr4(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	// Empty buffer
-	_, _, err = conn.WriteMsgUDP(nil, nil, &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9999})
-	_ = err
 }
 
 // --- ListenTCP/UDP bind error paths ---

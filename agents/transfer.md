@@ -44,7 +44,9 @@ On success, these methods refresh `RemoteAddr()` from the kernel. It returns `ni
 
 ### Linux UDP messages
 
-For connected `WriteMsgUDP`, pass `nil` as the destination. On success, `n` counts payload bytes and `oobn` counts submitted control bytes.
+For `WriteMsgUDP` and each `SendMessages` entry, a `nil` destination uses the connected peer. An explicit address overrides the destination for one message. The socket still receives only from its connected peer. To exchange messages with several peers, use an unconnected socket and supply a destination for every send.
+
+On a successful `WriteMsgUDP`, `n` counts payload bytes and `oobn` counts submitted control bytes.
 
 Use [`ReadMsgUDP`](../example_linux_test.go) to tell an exact fit from a truncated payload. Even on success, check `sock.MSG_TRUNC` for lost payload bytes and `sock.MSG_CTRUNC` for lost control data. `ReadMsgUDP(nil, oob)` can discard the payload and still return complete control data in `oob[:oobn]`. The next read starts a new message.
 
@@ -62,5 +64,5 @@ In a [batch](../examples/udp_test.go), `k` counts messages. After a short send, 
 Run the stream and message checks from the module root on Linux.
 
 ```sh
-go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
+go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageDestinations|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
 ```

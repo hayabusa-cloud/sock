@@ -69,13 +69,13 @@ func (c *UDPConn) readMsgUDP(b, oob []byte) (n, oobn, flags int, addr *UDPAddr, 
 	return int(rn), int(msg.Controllen), int(msg.Flags), decodeUDPAddr(&rsa), nil
 }
 
-// WriteMsgUDP writes a message to addr via c if c isn't connected, or to c's
-// remote address if c is connected (in which case addr must be nil). The payload
-// is copied from b and the associated out-of-band data is copied from oob.
-// It returns the number of payload and out-of-band bytes written.
+// WriteMsgUDP sends payload b and control data oob to addr. It returns the
+// number of payload bytes sent and the number of control bytes submitted.
 //
-// This method supports ancillary data (control messages) for advanced use cases
-// such as setting packet info, timestamps, or other socket options.
+// An explicit addr applies only to this message and leaves the connected
+// peer unchanged. If addr is nil, WriteMsgUDP uses the connected peer or
+// returns (0, 0, [ErrNotConnected]) if the socket has no peer.
+//
 // The packages golang.org/x/net/ipv4 and golang.org/x/net/ipv6 can be used
 // to manipulate IP-level socket options in oob.
 //

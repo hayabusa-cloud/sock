@@ -38,25 +38,26 @@ func checkDatagramPeer(t *testing.T, sender, receiver sock.Conn) {
 	}
 }
 
+func listenUDPLoopback(t *testing.T, network string) *sock.UDPConn {
+	t.Helper()
+	ip := sock.IPv4LoopBack
+	if network == "udp6" {
+		ip = sock.IPv6LoopBack
+	}
+	c, err := sock.ListenUDP(network, &sock.UDPAddr{IP: ip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
 func TestUDPConnConnect(t *testing.T) {
 	for _, network := range []string{"udp4", "udp6"} {
 		t.Run(network, func(t *testing.T) {
-			ip := sock.IPv4LoopBack
-			if network == "udp6" {
-				ip = sock.IPv6LoopBack
-			}
-			bind := func() *sock.UDPConn {
-				t.Helper()
-				c, err := sock.ListenUDP(network, &sock.UDPAddr{IP: ip})
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { c.Close() })
-				return c
-			}
-			a, b := bind(), bind()
+			a, b := listenUDPLoopback(t, network), listenUDPLoopback(t, network)
 			addr := a.LocalAddr().(*sock.UDPAddr)
-			c := bind()
+			c := listenUDPLoopback(t, network)
 			// Linux selects loopback for an unspecified destination.
 			var dst sock.Sockaddr = sock.NewSockaddrInet4([4]byte{}, uint16(addr.Port))
 			if network == "udp6" {
@@ -90,6 +91,57 @@ func TestUDPConnConnect(t *testing.T) {
 			if n, err := d.Write(nil); n != 0 || err != sock.ErrNotConnected {
 				t.Fatalf("Write after disconnect = (%d, %v)", n, err)
 			}
+		})
+	}
+}
+
+func TestUDPMessageDestinations(t *testing.T) {
+	for _, network := range []string{"udp4", "udp6"} {
+		t.Run(network, func(t *testing.T) {
+			sender := listenUDPLoopback(t, network)
+			if n, oobn, err := sender.WriteMsgUDP([]byte("x"), nil, nil); n != 0 || oobn != 0 || err != sock.ErrNotConnected {
+				t.Fatalf("WriteMsgUDP without destination = (%d, %d, %v)", n, oobn, err)
+			}
+			if k, err := sender.SendMessages([]sock.UDPMessage{{}}); k != 0 || err != sock.ErrNotConnected {
+				t.Fatalf("SendMessages without destination = (%d, %v)", k, err)
+			}
+
+			peer, other := listenUDPLoopback(t, network), listenUDPLoopback(t, network)
+			if err := sender.Connect(sock.UDPAddrToSockaddr(peer.LocalAddr().(*sock.UDPAddr))); err != nil {
+				t.Fatal(err)
+			}
+			receive := func(c *sock.UDPConn, want string) {
+				t.Helper()
+				waitForUDPDatagram(t, c)
+				var buf [16]byte
+				n, _, flags, from, err := c.ReadMsgUDP(buf[:], nil)
+				if err != nil || flags&sock.MSG_TRUNC != 0 || string(buf[:n]) != want {
+					t.Fatalf("ReadMsgUDP at %v = (%d, %#x, %v), buffer %q, want %q", c.LocalAddr(), n, flags, err, buf, want)
+				}
+				if from == nil || from.String() != sender.LocalAddr().String() {
+					t.Fatalf("source = %v, want %v", from, sender.LocalAddr())
+				}
+			}
+
+			// An empty message can have its own destination.
+			dst := other.LocalAddr().(*sock.UDPAddr)
+			if n, oobn, err := sender.WriteMsgUDP(nil, nil, dst); err != nil || n != 0 || oobn != 0 {
+				t.Fatalf("WriteMsgUDP to %v = (%d, %d, %v)", dst, n, oobn, err)
+			}
+			receive(other, "")
+			if n, oobn, err := sender.WriteMsgUDP([]byte("peer"), nil, nil); err != nil || n != len("peer") || oobn != 0 {
+				t.Fatalf("WriteMsgUDP to peer = (%d, %d, %v)", n, oobn, err)
+			}
+			receive(peer, "peer")
+
+			msgs := []sock.UDPMessage{
+				{Addr: dst, Buffers: [][]byte{[]byte("other")}},
+				{Buffers: [][]byte{[]byte("default")}},
+			}
+			sock.TransferUDPBatchForTest(t, sender.SendMessages, msgs)
+			receive(other, "other")
+			receive(peer, "default")
+			checkDatagramPeer(t, sender, peer)
 		})
 	}
 }
