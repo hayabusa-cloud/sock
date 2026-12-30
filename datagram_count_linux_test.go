@@ -45,6 +45,10 @@ func TestUDPDatagramErrorCounts(t *testing.T) {
 	if n, oobn, err := conn.WriteMsgUDP(oversize, nil, target); n != 0 || oobn != 0 || err != sock.ErrMessageTooLarge {
 		t.Errorf("WriteMsgUDP oversized datagram = (%d, %d, %v)", n, oobn, err)
 	}
+	// A zero cmsg_len cannot describe even the control header.
+	if n, oobn, err := conn.WriteMsgUDP(buf[:], make([]byte, sock.SizeofCmsghdr), target); n != 0 || oobn != 0 || err != sock.ErrInvalidParam {
+		t.Errorf("WriteMsgUDP malformed control header = (%d, %d, %v)", n, oobn, err)
+	}
 
 	// The first datagram succeeds. Retrying the oversized suffix sends nothing.
 	msgs := []sock.UDPMessage{
@@ -106,25 +110,71 @@ func TestUDPBatchPayloadCounts(t *testing.T) {
 	}
 }
 
+func setRecvTTL(t *testing.T, conn *sock.UDPConn, on int32) {
+	t.Helper()
+	if errno := zcall.Setsockopt(uintptr(conn.FD().Raw()), syscall.IPPROTO_IP, syscall.IP_RECVTTL,
+		unsafe.Pointer(&on), unsafe.Sizeof(on)); errno != 0 {
+		t.Fatalf("IP_RECVTTL = %d: %v", on, syscall.Errno(errno))
+	}
+}
+
+func ttlControl(value int32) []byte {
+	ttl := make([]byte, sock.CmsgSpace(4))
+	header := (*sock.Cmsghdr)(unsafe.Pointer(&ttl[0]))
+	*header = sock.Cmsghdr{Len: uint64(sock.CmsgLen(4)), Level: syscall.IPPROTO_IP, Type: syscall.IP_TTL}
+	*(*int32)(sock.CmsgData(header)) = value
+	return ttl
+}
+
+func TestUDPMessageControlCounts(t *testing.T) {
+	receiver, sender := newUDPTestPair(t)
+	setRecvTTL(t, receiver, 1)
+	deadline := time.Now().Add(2 * time.Second)
+	if err := receiver.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
+	// With no payload buffer, only MSG_TRUNC distinguishes an empty
+	// datagram from a discarded payload. Control data can still fit.
+	ttl := ttlControl(42)
+	for _, tc := range []struct {
+		payload   string
+		space     int
+		wantOOB   int
+		wantFlags int
+	}{
+		{"", 64, len(ttl), 0},
+		{"x", 64, len(ttl), sock.MSG_TRUNC},
+		{"", 1, 0, sock.MSG_CTRUNC},
+		{"x", 1, 0, sock.MSG_TRUNC | sock.MSG_CTRUNC},
+	} {
+		n, oobn, err := sender.WriteMsgUDP([]byte(tc.payload), ttl, nil)
+		if err != nil || n != len(tc.payload) || oobn != len(ttl) {
+			t.Fatalf("WriteMsgUDP(%q) = (%d, %d, %v), want (%d, %d, nil)", tc.payload, n, oobn, err, len(tc.payload), len(ttl))
+		}
+		oob := make([]byte, tc.space)
+		n, oobn, flags, _, err := receiver.ReadMsgUDP(nil, oob)
+		if err != nil || n != 0 || oobn != tc.wantOOB || flags&(sock.MSG_TRUNC|sock.MSG_CTRUNC) != tc.wantFlags {
+			t.Fatalf("sent %q, control space %d: ReadMsgUDP = (%d, %d, %#x, %v), want (0, %d, %#x, nil)", tc.payload, tc.space, n, oobn, flags, err, tc.wantOOB, tc.wantFlags)
+		}
+		if oobn > 0 && !bytes.Equal(oob[:sock.CmsgLen(4)], ttl[:sock.CmsgLen(4)]) {
+			t.Fatalf("unexpected TTL control message: %x", oob[:oobn])
+		}
+	}
+}
+
 func TestUDPBatchControlCounts(t *testing.T) {
 	conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	recvTTL := func(on int32) {
-		t.Helper()
-		if errno := zcall.Setsockopt(uintptr(conn.FD().Raw()), syscall.IPPROTO_IP, syscall.IP_RECVTTL,
-			unsafe.Pointer(&on), unsafe.Sizeof(on)); errno != 0 {
-			t.Fatalf("IP_RECVTTL = %d: %v", on, syscall.Errno(errno))
-		}
-	}
-	recvTTL(1)
+	setRecvTTL(t, conn, 1)
 
-	ttl := make([]byte, sock.CmsgSpace(4))
-	header := (*sock.Cmsghdr)(unsafe.Pointer(&ttl[0]))
-	*header = sock.Cmsghdr{Len: uint64(sock.CmsgLen(4)), Level: syscall.IPPROTO_IP, Type: syscall.IP_TTL}
-	*(*int32)(sock.CmsgData(header)) = 42
+	ttl := ttlControl(42)
 	target := conn.LocalAddr().(*sock.UDPAddr)
 	send := []sock.UDPMessage{
 		{Addr: target, Buffers: [][]byte{{'a'}}, OOB: ttl},
@@ -165,7 +215,7 @@ func TestUDPBatchControlCounts(t *testing.T) {
 		t.Fatalf("intact control count = %d, flags = %#x", recv[1].NN, recv[1].Flags)
 	}
 
-	recvTTL(0)
+	setRecvTTL(t, conn, 0)
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}

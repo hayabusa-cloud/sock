@@ -44,7 +44,9 @@ On success, these methods refresh `RemoteAddr()` from the kernel. It returns `ni
 
 ### Linux UDP messages
 
-Use [`ReadMsgUDP`](../example_linux_test.go) to tell an exact fit from a truncated payload. Check `flags` even when the error is nil. `sock.MSG_TRUNC` marks lost payload bytes and `sock.MSG_CTRUNC` marks lost control data. The next read starts a new message. For connected `WriteMsgUDP`, pass `nil` as the destination.
+For connected `WriteMsgUDP`, pass `nil` as the destination. On success, `n` counts payload bytes and `oobn` counts submitted control bytes.
+
+Use [`ReadMsgUDP`](../example_linux_test.go) to tell an exact fit from a truncated payload. Even on success, check `sock.MSG_TRUNC` for lost payload bytes and `sock.MSG_CTRUNC` for lost control data. `ReadMsgUDP(nil, oob)` can discard the payload and still return complete control data in `oob[:oobn]`. The next read starts a new message.
 
 In a [batch](../examples/udp_test.go), `k` counts messages. After a short send, continue with `msgs[k:]` even if the error is nil. After a receive, inspect only `msgs[:k]`. Check each entry's `Flags` before using the `N` payload bytes across `Buffers` or the control data in `OOB[:NN]`.
 
@@ -60,5 +62,5 @@ In a [batch](../examples/udp_test.go), `k` counts messages. After a short send, 
 Run the stream and message checks from the module root on Linux.
 
 ```sh
-go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPBatch.*)$' . ./examples
+go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
 ```
