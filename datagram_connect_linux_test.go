@@ -52,6 +52,39 @@ func listenUDPLoopback(t *testing.T, network string) *sock.UDPConn {
 	return c
 }
 
+func TestDialUDPUnspecifiedPeer(t *testing.T) {
+	for _, network := range []string{"udp4", "udp6"} {
+		t.Run(network, func(t *testing.T) {
+			peer := listenUDPLoopback(t, network)
+			addr := peer.LocalAddr().(*sock.UDPAddr)
+			dst := &sock.UDPAddr{IP: sock.IPV4zero, Port: addr.Port}
+			if network == "udp6" {
+				dst.IP = sock.IPV6unspecified
+			}
+			want := dst.String()
+			c, err := sock.DialUDP(network, nil, dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if got := c.RemoteAddr(); got == nil || got.String() != want {
+				t.Fatalf("RemoteAddr after dial = %v, want %s", got, want)
+			}
+			sa, err := sock.GetPeername(c.FD())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := sock.SockaddrToUDPAddr(sa); got == nil || got.String() != addr.String() {
+				t.Fatalf("kernel peer = %v, want %v", got, addr)
+			}
+			if err := c.Connect(sock.UDPAddrToSockaddr(dst)); err != nil {
+				t.Fatal(err)
+			}
+			checkDatagramPeer(t, c, peer)
+		})
+	}
+}
+
 func TestUDPConnConnect(t *testing.T) {
 	for _, network := range []string{"udp4", "udp6"} {
 		t.Run(network, func(t *testing.T) {
@@ -73,10 +106,20 @@ func TestUDPConnConnect(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer d.Close()
+			if n, err := a.WriteTo([]byte{'a'}, d.LocalAddr()); err != nil || n != 1 {
+				t.Fatalf("WriteTo = (%d, %v)", n, err)
+			}
+			waitForUDPDatagram(t, d) // Confirm the message is queued before changing peers.
 			if err := d.Connect(sock.UDPAddrToSockaddr(b.LocalAddr().(*sock.UDPAddr))); err != nil {
 				t.Fatal(err)
 			}
 			checkDatagramPeer(t, d, b)
+			var buf [1]byte
+			n, from, err := d.ReadFrom(buf[:])
+			if err != nil || n != 1 || buf[0] != 'a' || from == nil || from.String() != addr.String() {
+				t.Fatalf("ReadFrom after peer change = (%d, %v, %v), data %q, want 'a' from %v", n, from, err, buf, addr)
+			}
+
 			if err := d.Connect(sock.NewSockaddrUnix("@invalid-family")); err == nil {
 				t.Fatal("UDP accepted a Unix address")
 			}

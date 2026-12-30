@@ -42,9 +42,13 @@ Take exclusive access to the connection and pass a valid socket address to `Conn
 
 On success, these methods refresh `RemoteAddr()` from the kernel. It returns `nil` when no peer is known. Changing the peer through the embedded socket or a raw descriptor [bypasses the update](../doc.go#L49-L52).
 
+After `DialUDP`, `DialUDP4`, or `DialUDP6`, `RemoteAddr()` reports the requested destination. If you dial `0.0.0.0` or `::`, use `sock.GetPeername(c.FD())` to find the peer the kernel selected.
+
 ### Linux UDP messages
 
-For `WriteMsgUDP` and each `SendMessages` entry, a `nil` destination uses the connected peer. An explicit address overrides the destination for one message. The socket still receives only from its connected peer. To exchange messages with several peers, use an unconnected socket and supply a destination for every send.
+For `WriteMsgUDP` and each `SendMessages` entry, a `nil` destination uses the connected peer. An explicit address overrides the destination for one message and leaves the peer unchanged. To exchange messages with several peers, use an unconnected socket and supply a destination for every send.
+
+Linux filters new arrivals by the connected peer. After `Connect`, a read can still return a datagram queued from the previous peer. Check the sender returned by `ReadFrom` or `ReadMsgUDP`, or inspect `UDPMessage.Addr` for each message in a receive batch.
 
 On a successful `WriteMsgUDP`, `n` counts payload bytes and `oobn` counts submitted control bytes.
 
@@ -64,5 +68,5 @@ In a [batch](../examples/udp_test.go), `k` counts messages. After a short send, 
 Run the stream and message checks from the module root on Linux.
 
 ```sh
-go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageDestinations|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
+go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|DialUDPUnspecifiedPeer|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageDestinations|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
 ```

@@ -115,6 +115,9 @@ func (c *UDPConn) LocalAddr() Addr { return c.laddr }
 
 // Connect sets the default datagram peer and refreshes [UDPConn.RemoteAddr].
 // Call it with exclusive access to the connection.
+//
+// On Linux, datagrams queued before a peer change remain available.
+// Use [UDPConn.ReadFrom] to identify the sender of each datagram.
 func (c *UDPConn) Connect(addr Sockaddr) error {
 	if err := c.UDPSocket.Connect(addr); err != nil {
 		return err
@@ -123,7 +126,11 @@ func (c *UDPConn) Connect(addr Sockaddr) error {
 	return nil
 }
 
-// RemoteAddr returns the peer address, or nil if none is known.
+// RemoteAddr returns the cached peer address, or nil if none is known.
+// [DialUDP], [DialUDP4], and [DialUDP6] cache the requested address, even
+// when the kernel selects a concrete peer for an unspecified IP.
+// A successful [UDPConn.Connect] refreshes the cache from the kernel.
+// Use [GetPeername] to query the kernel directly.
 //
 //go:nosplit
 func (c *UDPConn) RemoteAddr() Addr {
