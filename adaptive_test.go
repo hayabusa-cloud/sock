@@ -76,6 +76,32 @@ func TestReadReadyAfterDeadline(t *testing.T) {
 	})
 }
 
+func TestRecvMessagesAdaptiveSuccess(t *testing.T) {
+	receiver, sender := newUDPTestPair(t)
+	synctest.Test(t, func(t *testing.T) {
+		if err := receiver.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		const payload = "hello"
+		go func() {
+			synctest.Wait() // Let the empty receive queue put the reader into backoff.
+			if n, err := sender.Write([]byte(payload)); err != nil || n != len(payload) {
+				t.Errorf("Write = (%d, %v)", n, err)
+			}
+		}()
+
+		var buf [16]byte
+		msgs := []sock.UDPMessage{{Buffers: [][]byte{buf[:]}}}
+		k, err := receiver.RecvMessagesAdaptive(msgs)
+		if err != nil || k != 1 {
+			t.Fatalf("RecvMessagesAdaptive = (%d, %v), want (1, nil)", k, err)
+		}
+		if got := string(buf[:msgs[0].N]); got != payload {
+			t.Errorf("received %q, want %q", got, payload)
+		}
+	})
+}
+
 func TestClearReadDeadlineDuringRetry(t *testing.T) {
 	c, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
 	if err != nil {

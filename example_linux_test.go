@@ -43,3 +43,36 @@ func ExampleUDPConn_Read() {
 	// 0 true
 	// 0 <nil>
 }
+
+// Both datagrams fill the buffer. Only the first one fits.
+func ExampleUDPConn_ReadMsgUDP() {
+	conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
+	if err != nil {
+		panic(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		panic(err)
+	}
+
+	var buf [4]byte
+	for _, payload := range []string{"ping", "ping!"} {
+		if _, err := conn.WriteTo([]byte(payload), conn.LocalAddr()); err != nil {
+			panic(err)
+		}
+		n, _, flags, _, err := conn.ReadMsgUDP(buf[:], nil)
+		if err != nil {
+			panic(err)
+		}
+		if flags&sock.MSG_TRUNC != 0 {
+			// The next read starts a new datagram. Discard this prefix.
+			fmt.Println(n, "truncated")
+			continue
+		}
+		fmt.Println(n, string(buf[:n]))
+	}
+
+	// Output:
+	// 4 ping
+	// 4 truncated
+}

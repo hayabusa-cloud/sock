@@ -187,19 +187,23 @@ func TestUDPBatch(t *testing.T) {
 		{Buffers: [][]byte{make([]byte, 8)}},
 		{Buffers: [][]byte{make([]byte, 8)}},
 	}
+	var got []string
 	receiver.SetReadDeadline(time.Now().Add(2 * time.Second))
-	for received := 0; received < len(in); {
-		k, err := receiver.RecvMessagesAdaptive(in[received:])
-		received += k // Even a message with N == 0 advances the count.
+	for len(in) > 0 {
+		k, err := receiver.RecvMessagesAdaptive(in)
+		for _, msg := range in[:k] {
+			// A truncated message has already left the queue.
+			if msg.Flags&(sock.MSG_TRUNC|sock.MSG_CTRUNC) != 0 {
+				t.Fatalf("truncated UDP message: flags=%#x", msg.Flags)
+			}
+			got = append(got, string(msg.Buffers[0][:msg.N]))
+		}
+		in = in[k:] // An empty datagram still consumes one entry.
 		if err != nil {
-			t.Fatalf("receive: %v (%d received)", err, received)
+			t.Fatalf("receive: %v (%d left)", err, len(in))
 		}
 	}
-	// UDP does not guarantee delivery order. Check the two payloads as a set.
-	var got []string
-	for _, msg := range in {
-		got = append(got, string(msg.Buffers[0][:msg.N]))
-	}
+	// UDP does not guarantee delivery order.
 	slices.Sort(got)
 	if !slices.Equal(got, []string{"", "ping"}) {
 		t.Errorf("received %q, want one empty datagram and one ping", got)

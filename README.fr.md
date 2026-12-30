@@ -13,7 +13,7 @@ E/S non bloquantes sur sockets et accès direct aux descripteurs de fichiers en 
 
 Le paquet `sock` est une bibliothèque Go qui fournit des sockets TCP, UDP et de domaine Unix en mode non bloquant. Il permet de choisir qui attend que le socket soit prêt. Une boucle d’événements peut tenter une lecture, traiter d’autres connexions et revenir à la première dès que les données arrivent. Une goroutine dédiée à une connexion peut fixer une échéance et laisser `sock` réessayer la lecture.
 
-Même si la lecture renvoie zéro octet, la suite dépend du résultat. Avec un tampon de taille non nulle sur un socket UDP, `(0, iox.ErrWouldBlock)` indique que la file de réception est vide. Le résultat `(0, nil)` indique qu’un datagramme vide vient d’être reçu. Le compteur donne le nombre d’octets transférés. L’erreur et le type de socket déterminent la suite du traitement.
+Le nombre d’octets indique la quantité de données transférées. L’erreur et le type de socket déterminent la suite du traitement. Lors d’une lecture sur un socket UDP avec un tampon de taille non nulle, `(0, iox.ErrWouldBlock)` indique que la file de réception est vide. Attendez que le socket soit prêt en lecture et réessayez. Si le résultat est `(0, nil)`, transmettez le datagramme vide à l’application.
 
 ## Installation
 
@@ -54,7 +54,9 @@ fmt.Println(n, err)
 
 L’[exemple](example_linux_test.go) affiche `0 true` puis `0 <nil>`. `DialUDP4` définit le correspondant pour `Read` et `Write`. Pour répondre à plusieurs clients, passez à `WriteTo` l’adresse de l’émetteur renvoyée par `ReadFrom`. [Exemples d’écho UDP](examples/udp_test.go)
 
-Par défaut, chaque lecture réussie retire un datagramme de la file, même avec un tampon de taille nulle. Dimensionnez le tampon en fonction du plus grand datagramme attendu. Les octets qui dépassent sa capacité sont perdus.
+Par défaut, `Read` retire un datagramme de la file. Les octets qui dépassent la capacité du tampon sont perdus. Dimensionnez le tampon en fonction du plus grand datagramme attendu. `Read(nil)` peut écarter un datagramme entier. Sous macOS, cet appel peut aussi renvoyer `(0, nil)` lorsque la file est vide.
+
+Avec un tampon de quatre octets, `Read` copie `"ping"` et renvoie `(4, nil)` aussi bien pour `"ping"` que pour `"ping!"`. Sous Linux, `ReadMsgUDP` permet de les distinguer. Cette méthode ne positionne le drapeau `sock.MSG_TRUNC` que pour `"ping!"`.
 
 ## Flux TCP
 
@@ -121,9 +123,9 @@ Dans le modèle Strike–Spin–Adapt, `sock` commence par un appel système non
 
 ## Lots UDP sous Linux
 
-`SendMessages` et `RecvMessages` utilisent `sendmmsg` et `recvmmsg`. Chaque appel renvoie un nombre de messages et reste non bloquant même si une échéance est fixée. Les variantes `Adaptive` respectent l’échéance du sens de transfert concerné.
+`SendMessages` et `RecvMessages` utilisent `sendmmsg` et `recvmmsg`. Chaque appel renvoie un nombre de messages et reste non bloquant même si une échéance est fixée. Les variantes `Adaptive` consultent l’échéance pour décider si elles doivent réessayer lorsqu’une opération risque de bloquer. Un appel peut ne traiter qu’une partie du lot sans renvoyer d’erreur.
 
-Dans cet exemple, un socket s’envoie deux datagrammes. Les tampons `"pi"` et `"ng"` appartiennent à un même message. Le second message est vide. Chaque boucle avance de `k` entrées. Lorsqu’un appel ne traite qu’une partie du lot, l’appel suivant reprend au premier message restant.
+Le socket s’envoie deux datagrammes. Les tampons `"pi"` et `"ng"` forment un seul message. Le second message est vide. Si le premier envoi renvoie `(1, nil)`, il ne reste dans `pending[k:]` que le datagramme vide à envoyer.
 
 ```go
 conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
@@ -153,6 +155,9 @@ in := []sock.UDPMessage{
 for len(in) > 0 {
 	k, err := conn.RecvMessagesAdaptive(in)
 	for _, msg := range in[:k] {
+		if msg.Flags&(sock.MSG_TRUNC|sock.MSG_CTRUNC) != 0 {
+			panic("truncated UDP message")
+		}
 		fmt.Println(msg.N, msg.NN)
 	}
 	in = in[k:]
@@ -162,7 +167,9 @@ for len(in) > 0 {
 }
 ```
 
-L’exemple affiche `4 0` et `0 0` dans un ordre quelconque. `N` compte les octets de charge utile répartis dans `Buffers` et `NN` les octets de contrôle. Lisez les données de contrôle dans `OOB[:NN]` et examinez `Flags` pour vérifier si la charge utile (`MSG_TRUNC`) ou les données de contrôle (`MSG_CTRUNC`) ont été tronquées. Pour un seul message accompagné de données de contrôle, utilisez `ReadMsgUDP` ou `WriteMsgUDP`.
+L’exemple affiche `4 0` et `0 0` dans un ordre quelconque. `N` compte les octets de charge utile répartis dans `Buffers` et `NN` les octets de contrôle dans `OOB[:NN]`.
+
+Vérifiez dans `Flags` si la charge utile (`MSG_TRUNC`) ou les données de contrôle (`MSG_CTRUNC`) ont été tronquées. Si `N == 0`, la charge utile n’est vide que si le drapeau `MSG_TRUNC` est désactivé. Pour un seul message accompagné de données de contrôle, utilisez `ReadMsgUDP` ou `WriteMsgUDP`.
 
 `UDP_SEGMENT` peut découper un message en plusieurs datagrammes à l’envoi. `UDP_GRO` peut regrouper plusieurs datagrammes en un seul message à la réception. Prévoyez assez de place pour toute la charge utile et utilisez la taille de segment indiquée dans le message de contrôle `UDP_GRO` pour séparer les datagrammes.
 

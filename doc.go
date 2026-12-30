@@ -29,9 +29,9 @@
 // [TCPConn.Read] reports [io.EOF] once the peer has finished sending and
 // its data has been drained. At that point [NetSocket.Read] returns (0, nil).
 //
-// By default, each successful [UDPConn.Read] consumes one datagram.
-// Bytes that do not fit are discarded, even if the buffer is empty.
-// With a nonempty buffer, (0, nil) means an empty datagram arrived.
+// By default, [UDPConn.Read] takes one queued datagram and discards any
+// bytes that do not fit. Use a nonempty buffer to distinguish an empty
+// datagram (0, nil) from an empty queue (0, [iox.ErrWouldBlock]).
 // Use [UDPConn.ReadFrom] for the sender's address and [UDPConn.WriteTo] to reply.
 //
 // On Linux, UDP_SEGMENT can split one write into several datagrams.

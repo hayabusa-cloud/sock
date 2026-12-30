@@ -25,7 +25,9 @@ If you need to return to an event loop after a [partial write](../examples/AGENT
 
 Use `ListenUDP4` or `ListenUDP6` with `ReadFrom` and `WriteTo` to reply to each sender. `DialUDP4` or `DialUDP6` sets a peer for `Read` and `Write`. A stream copy can stop at an empty datagram.
 
-By default, a successful `UDPConn.Read` consumes one datagram and discards any bytes that do not fit. `Read(nil)` can discard the entire datagram. A successful connected `Write(nil)` sends one empty datagram. The underlying `FD().Read(nil)` and `FD().Write(nil)` skip the syscall.
+By default, `UDPConn.Read` takes one queued datagram and discards any bytes that do not fit. Use a nonempty buffer to distinguish an empty datagram from an empty queue. `Read(nil)` can discard a queued datagram, and on macOS it can also return `(0, nil)` on an empty queue.
+
+A successful connected `Write(nil)` sends one empty datagram. The underlying `FD().Read(nil)` and `FD().Write(nil)` skip the syscall.
 
 `UnixConn` also preserves empty records on `unixgram` and `unixpacket`. `ReadFrom` can return a `nil` address for an unnamed sender. For `WriteTo`, match `UnixAddr.Net` to the socket kind.
 
@@ -42,14 +44,21 @@ On success, these methods refresh `RemoteAddr()` from the kernel. It returns `ni
 
 ### Linux UDP messages
 
-`SetUDPSegment(fd, 4)` can split a 12-byte write into three datagrams. If the receiver enables `UDP_GRO` with `SetUDPGRO`, a four-byte read can return the first datagram and discard the other two.
+Use [`ReadMsgUDP`](../example_linux_test.go) to tell an exact fit from a truncated payload. Check `flags` even when the error is nil. `sock.MSG_TRUNC` marks lost payload bytes and `sock.MSG_CTRUNC` marks lost control data. The next read starts a new message. For connected `WriteMsgUDP`, pass `nil` as the destination.
 
-With `UDP_GRO`, use `ReadMsgUDP` with room for the combined payload and control data. Check `MSG_TRUNC` (payload) and `MSG_CTRUNC` (control data) before interpreting the message. For an intact message, look for `UDP_GRO` in `oob[:oobn]`. If present, split `b[:n]` by the reported segment size. Otherwise deliver one datagram. For connected `WriteMsgUDP`, pass `nil` as the destination.
+In a [batch](../examples/udp_test.go), `k` counts messages. After a short send, continue with `msgs[k:]` even if the error is nil. After a receive, inspect only `msgs[:k]`. Check each entry's `Flags` before using the `N` payload bytes across `Buffers` or the control data in `OOB[:NN]`.
 
-In a [batch](../examples/udp_test.go), `k` counts processed entries, including empty messages. On send, keep `msgs[k:]` even after a short batch with `nil` error. On receive, inspect only `msgs[:k]`. Check each entry's `Flags` for truncation, read `N` payload bytes across `Buffers` and take control bytes from `OOB[:NN]`.
+| Where you see zero | What it means |
+|---|---|
+| `SendMessages` returns `(0, iox.ErrWouldBlock)` | No message was sent. Wait for writability and retry the same batch. |
+| `RecvMessages` returns `(0, iox.ErrWouldBlock)` | No message was available. Wait for readability and retry. |
+| On receive, `msg.N == 0` with `MSG_TRUNC` clear | The message had an empty payload. It counts toward `k`. |
+| On receive, `msg.N == 0` with `MSG_TRUNC` set | None of the payload fit. The message still counts toward `k` and cannot be read again. |
+
+`SetUDPSegment(fd, 4)` can split a 12-byte write into three datagrams. If the receiver enables `UDP_GRO` with `SetUDPGRO`, a four-byte read can return the first datagram and discard the other two. Give `ReadMsgUDP` room for the combined payload and control data. For an intact message, look for `UDP_GRO` in `oob[:oobn]`. If present, split `b[:n]` by the reported segment size. Otherwise deliver one datagram.
 
 Run the stream and message checks from the module root on Linux.
 
 ```sh
-go test -count=1 -timeout=120s -run '^(TestTCPStreamCopy|TestUDPReadIntoEmptyBuffer|TestConnectedUDPDatagrams|TestUDPConnConnect|TestUnixgramConnect|TestUnixPacketRecords|TestUDPBatch|TestUDPBatchControlCounts)$' . ./examples
+go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPBatch.*)$' . ./examples
 ```

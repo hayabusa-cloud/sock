@@ -17,7 +17,10 @@ import (
 // copied into b, the number of bytes copied into oob, the flags set on the
 // message, and the source address of the message.
 //
-// Check flags for MSG_TRUNC (payload) and MSG_CTRUNC (control data).
+// Even when err is nil, check flags for [MSG_TRUNC] (payload) and
+// [MSG_CTRUNC] (control data). Any bytes that did not fit are lost.
+// The next read starts a new message.
+//
 // If a UDP_GRO control message is present in oob[:oobn], its segment size
 // tells you how to split b[:n] into datagrams. See [SetUDPGRO].
 //

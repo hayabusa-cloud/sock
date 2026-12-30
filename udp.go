@@ -63,8 +63,7 @@ func applyUDPDefaults(fd *iofd.FD) error {
 //go:nosplit
 func (s *UDPSocket) Protocol() UnderlyingProtocol { return UnderlyingProtocolDgram }
 
-// Read receives one datagram by default. On Linux, UDP_GRO can combine
-// several datagrams in one read. Read discards any bytes that do not fit in buf.
+// Read works like [UDPConn.Read] without deadline retries.
 func (s *UDPSocket) Read(buf []byte) (int, error) {
 	return s.recvFrom(buf, nil, nil)
 }
@@ -173,9 +172,12 @@ func (c *UDPConn) WriteTo(buf []byte, addr Addr) (int, error) {
 	return adaptiveWrite(func() (int, error) { return c.UDPSocket.SendTo(buf, udpAddr) }, &c.deadline)
 }
 
-// Read consumes one datagram by default, even if buf is empty.
-// On Linux, UDP_GRO can combine several datagrams in one read.
-// Any bytes of the combined message that do not fit in buf are discarded.
+// Read receives one datagram by default and discards any bytes that do
+// not fit in buf. On Linux, UDP_GRO can combine several datagrams in one read.
+//
+// Use a nonempty buffer to distinguish an empty datagram from an empty queue.
+// Read(nil) can discard a queued datagram. On macOS, it can also return
+// (0, nil) when the queue is empty.
 func (c *UDPConn) Read(buf []byte) (int, error) {
 	return adaptiveRead(func() (int, error) { return c.UDPSocket.Read(buf) }, &c.deadline)
 }
