@@ -4385,17 +4385,15 @@ func TestDialUnix_StreamWithListener(t *testing.T) {
 
 	// Dial to listener
 	conn, err := DialUnix("unix", nil, &UnixAddr{Name: name, Net: "unix"})
-	if err != nil && err != ErrInProgress {
+	if err != nil {
 		t.Fatalf("DialUnix failed: %v", err)
 	}
-	if conn != nil {
-		defer conn.Close()
-		if conn.LocalAddr() == nil {
-			t.Error("LocalAddr returned nil")
-		}
-		if conn.RemoteAddr() == nil {
-			t.Error("RemoteAddr returned nil")
-		}
+	defer conn.Close()
+	if got := conn.LocalAddr(); got != nil {
+		t.Errorf("LocalAddr() = %#v, want nil", got)
+	}
+	if got := conn.RemoteAddr(); got == nil || got.Network() != "unix" || got.String() != name {
+		t.Errorf("RemoteAddr() = %#v, want unix %q", got, name)
 	}
 }
 

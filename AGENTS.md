@@ -48,8 +48,8 @@ For complex code tasks, use [Koto](https://code.hybscloud.com/Koto) to lift the 
 Run these checks from the module root on Linux.
 
 ```sh
-go test -count=1 -timeout=120s -run '^ExampleUDPConn_Read$' -v .
+go test -count=1 -timeout=120s -run '^ExampleUDPConn_Read(MsgUDP)?$' -v .
 go test -count=1 -timeout=120s -v ./examples
 ```
 
-The [UDP example](example_linux_test.go) checks `0 true` for an empty queue and `0 <nil>` for an empty datagram. The [loopback examples](examples/AGENTS.md) exercise complete exchanges. For package review, see the [contributor guidance](.github/instructions/copilot.instructions.md).
+The [UDP examples](example_linux_test.go) distinguish an empty queue from an empty datagram and an exact fit from a [truncated payload](agents/transfer.md#linux-udp-messages). The [loopback examples](examples/AGENTS.md) exercise complete exchanges. For package review, see the [contributor guidance](.github/instructions/copilot.instructions.md).

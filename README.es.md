@@ -13,7 +13,7 @@ E/S no bloqueante en sockets y acceso directo a descriptores de archivo con Go e
 
 El paquete `sock` es una biblioteca de Go que ofrece sockets TCP, UDP y de dominio Unix en modo no bloqueante. Permite elegir quién espera a que el socket esté listo. Un bucle de eventos puede intentar una lectura, atender otras conexiones y volver cuando lleguen los datos. Una goroutine dedicada a una sola conexión puede fijar un plazo y dejar que `sock` reintente la lectura.
 
-Incluso cuando una lectura devuelve cero bytes, la acción siguiente depende del resultado. Al leer un socket UDP con un búfer de longitud positiva, `(0, iox.ErrWouldBlock)` indica que la cola está vacía. En cambio, `(0, nil)` indica que se ha recibido un datagrama vacío. El recuento indica cuántos bytes se transfirieron. El error y el tipo de socket determinan cómo continuar.
+El recuento indica cuántos bytes se transfirieron. El error y el tipo de socket determinan cómo continuar. Al leer un socket UDP con un búfer de longitud positiva, `(0, iox.ErrWouldBlock)` indica que la cola está vacía. Espera a que el socket esté listo para la lectura y vuelve a intentarlo. Si recibes `(0, nil)`, entrega el datagrama vacío a la aplicación.
 
 ## Instalación
 
@@ -54,7 +54,9 @@ fmt.Println(n, err)
 
 El [ejemplo](example_linux_test.go) imprime `0 true` y después `0 <nil>`. `DialUDP4` establece el extremo remoto para `Read` y `Write`. Para atender a varios clientes, pasa a `WriteTo` la dirección del emisor que devuelve `ReadFrom`. [Ejemplos de eco UDP](examples/udp_test.go)
 
-De forma predeterminada, cada lectura correcta consume un datagrama, incluso si el búfer tiene longitud cero. Reserva espacio para el datagrama más grande que esperes recibir. Los bytes que no quepan se descartan.
+De forma predeterminada, `Read` extrae un datagrama de la cola y descarta los bytes que no quepan en el búfer. Reserva espacio para el datagrama más grande que esperes recibir. `Read(nil)` puede descartar un datagrama entero. En macOS, también puede devolver `(0, nil)` cuando la cola está vacía.
+
+Con un búfer de cuatro bytes, `Read` copia `"ping"` y devuelve `(4, nil)` tanto para `"ping"` como para `"ping!"`. En Linux, `ReadMsgUDP` permite distinguirlos. Solo activa la marca `sock.MSG_TRUNC` para `"ping!"`.
 
 ## Flujos TCP
 
@@ -121,9 +123,9 @@ En el modelo Strike–Spin–Adapt, `sock` empieza con una llamada al sistema no
 
 ## Lotes UDP en Linux
 
-`SendMessages` y `RecvMessages` usan `sendmmsg` y `recvmmsg`. Ambas llamadas devuelven el número de mensajes y mantienen el modo no bloqueante incluso si se fija un plazo. Las variantes `Adaptive` respetan el plazo de la dirección correspondiente.
+`SendMessages` y `RecvMessages` usan `sendmmsg` y `recvmmsg`. Ambas llamadas devuelven el número de mensajes y mantienen el modo no bloqueante incluso si se fija un plazo. Las variantes `Adaptive` consultan el plazo para decidir si deben reintentar una operación que se bloquearía. Una llamada puede procesar solo parte del lote sin devolver un error.
 
-En este ejemplo, un socket se envía dos datagramas a sí mismo. Los búferes `"pi"` y `"ng"` forman un solo mensaje. El segundo está vacío. Cada bucle avanza `k` posiciones, de modo que si una llamada procesa parte del lote, la siguiente solo tiene que ocuparse de los mensajes restantes.
+El socket se envía dos datagramas a sí mismo. Los búferes `"pi"` y `"ng"` forman un solo mensaje. El segundo está vacío. Si el primer envío devuelve `(1, nil)`, en `pending[k:]` solo queda el datagrama vacío por enviar.
 
 ```go
 conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
@@ -153,6 +155,9 @@ in := []sock.UDPMessage{
 for len(in) > 0 {
 	k, err := conn.RecvMessagesAdaptive(in)
 	for _, msg := range in[:k] {
+		if msg.Flags&(sock.MSG_TRUNC|sock.MSG_CTRUNC) != 0 {
+			panic("truncated UDP message")
+		}
 		fmt.Println(msg.N, msg.NN)
 	}
 	in = in[k:]
@@ -162,7 +167,9 @@ for len(in) > 0 {
 }
 ```
 
-El ejemplo imprime `4 0` y `0 0` en cualquier orden. `N` cuenta los bytes de carga útil de todos los búferes de `Buffers` y `NN` cuenta los bytes de control. Lee los datos de control de `OOB[:NN]` y comprueba en `Flags` si se truncaron la carga útil (`MSG_TRUNC`) o los datos de control (`MSG_CTRUNC`). Para un solo mensaje con datos de control, usa `ReadMsgUDP` o `WriteMsgUDP`.
+El ejemplo imprime `4 0` y `0 0` en cualquier orden. `N` cuenta los bytes de carga útil repartidos entre los búferes de `Buffers` y `NN` los bytes de control de `OOB[:NN]`.
+
+Comprueba en `Flags` si se truncaron la carga útil (`MSG_TRUNC`) o los datos de control (`MSG_CTRUNC`). Si `N == 0`, la carga útil solo está vacía si `MSG_TRUNC` está desactivada. Para un solo mensaje con datos de control, usa `ReadMsgUDP` o `WriteMsgUDP`.
 
 `UDP_SEGMENT` puede dividir un mensaje saliente en varios datagramas. `UDP_GRO` puede agrupar varios datagramas en un solo mensaje al recibirlos. Reserva espacio para toda la carga útil y usa el tamaño de segmento indicado en el mensaje de control `UDP_GRO` para separar los datagramas.
 

@@ -228,6 +228,9 @@ func TestDialUnix(t *testing.T) {
 			t.Fatalf("DialUnix: %v", err)
 		}
 		defer conn.Close()
+		if got := conn.LocalAddr(); got != nil {
+			t.Errorf("LocalAddr() = %#v, want nil", got)
+		}
 	})
 
 	t.Run("unixgram", func(t *testing.T) {
@@ -244,6 +247,9 @@ func TestDialUnix(t *testing.T) {
 			t.Fatalf("DialUnix unixgram: %v", err)
 		}
 		defer conn.Close()
+		if got, ok := conn.LocalAddr().(*UnixAddr); !ok || got == nil || *got != *laddr {
+			t.Errorf("LocalAddr() = %#v, want %#v", conn.LocalAddr(), laddr)
+		}
 	})
 
 	t.Run("unixpacket", func(t *testing.T) {
@@ -262,26 +268,8 @@ func TestDialUnix(t *testing.T) {
 			t.Fatalf("DialUnix unixpacket: %v", err)
 		}
 		defer conn.Close()
-	})
-
-	t.Run("nil_laddr_keeps_localaddr_nil", func(t *testing.T) {
-		addr := uniqAddr("dial-nil-laddr", "unix")
-		lis, err := ListenUnix("unix", addr)
-		if err != nil {
-			t.Fatalf("ListenUnix: %v", err)
-		}
-		defer lis.Close()
-
-		conn, err := DialUnix("unix", nil, lis.Addr().(*UnixAddr))
-		if err != nil {
-			t.Fatalf("DialUnix nil laddr: %v", err)
-		}
-		defer conn.Close()
-
-		if laddr := conn.LocalAddr(); laddr != nil {
-			if ua, ok := laddr.(*UnixAddr); !ok || ua != nil {
-				t.Fatalf("LocalAddr() = %#v, want typed nil", laddr)
-			}
+		if got := conn.LocalAddr(); got != nil {
+			t.Errorf("LocalAddr() = %#v, want nil", got)
 		}
 	})
 }

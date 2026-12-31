@@ -5,7 +5,8 @@ Start with [doc.go](doc.go). Use the public API from `package sock_test`. Keep s
 | Caller decision | Example |
 |---|---|
 | Read a known length or wait for the peer to finish | [TCP echo](tcp_test.go) and [stream helpers](stream_helpers_test.go) |
-| Reply to a sender, connect to one peer or batch messages | [UDP](udp_test.go) and [empty datagram](../example_linux_test.go) |
+| Reply to a sender, connect to one peer or batch messages | [UDP echo and batches](udp_test.go) |
+| Recognize empty datagrams and truncated payloads | [UDP reads](../example_linux_test.go) |
 | Poll `Accept`, dispatch handlers and wait for them at shutdown | [Event loop](event_loop_test.go) |
 
 Run `go test -count=1 -timeout=120s -v ./examples` from the module root on Linux. See [caller responsibilities](../AGENTS.md) for socket lifetimes and retry choices.

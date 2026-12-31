@@ -63,8 +63,7 @@ func applyUDPDefaults(fd *iofd.FD) error {
 //go:nosplit
 func (s *UDPSocket) Protocol() UnderlyingProtocol { return UnderlyingProtocolDgram }
 
-// Read receives one datagram by default. On Linux, UDP_GRO can combine
-// several datagrams in one read. Read discards any bytes that do not fit in buf.
+// Read works like [UDPConn.Read] without deadline retries.
 func (s *UDPSocket) Read(buf []byte) (int, error) {
 	return s.recvFrom(buf, nil, nil)
 }
@@ -111,11 +110,22 @@ type UDPConn struct {
 	deadline deadlineState
 }
 
+// LocalAddr returns the local address cached when dialing or listening.
+// If you supplied a local address when dialing, LocalAddr returns that
+// address, including any wildcard IP or zero port.
+//
+// On Linux, disconnecting and reconnecting can change the local port
+// without updating LocalAddr. Use [GetSockname] for the current binding.
+//
 //go:nosplit
 func (c *UDPConn) LocalAddr() Addr { return c.laddr }
 
 // Connect sets the default datagram peer and refreshes [UDPConn.RemoteAddr].
-// Call it with exclusive access to the connection.
+// It leaves [UDPConn.LocalAddr] unchanged.
+// Call Connect with exclusive access to the connection.
+//
+// On Linux, datagrams queued before a peer change remain available.
+// Use [UDPConn.ReadFrom] to identify the sender of each datagram.
 func (c *UDPConn) Connect(addr Sockaddr) error {
 	if err := c.UDPSocket.Connect(addr); err != nil {
 		return err
@@ -124,7 +134,11 @@ func (c *UDPConn) Connect(addr Sockaddr) error {
 	return nil
 }
 
-// RemoteAddr returns the peer address, or nil if none is known.
+// RemoteAddr returns the cached peer address, or nil if none is known.
+// [DialUDP], [DialUDP4], and [DialUDP6] cache the requested address, even
+// when the kernel selects a concrete peer for an unspecified IP.
+// A successful [UDPConn.Connect] refreshes the cache from the kernel.
+// Use [GetPeername] to query the kernel directly.
 //
 //go:nosplit
 func (c *UDPConn) RemoteAddr() Addr {
@@ -173,9 +187,12 @@ func (c *UDPConn) WriteTo(buf []byte, addr Addr) (int, error) {
 	return adaptiveWrite(func() (int, error) { return c.UDPSocket.SendTo(buf, udpAddr) }, &c.deadline)
 }
 
-// Read consumes one datagram by default, even if buf is empty.
-// On Linux, UDP_GRO can combine several datagrams in one read.
-// Any bytes of the combined message that do not fit in buf are discarded.
+// Read receives one datagram by default and discards any bytes that do
+// not fit in buf. On Linux, UDP_GRO can combine several datagrams in one read.
+//
+// Use a nonempty buffer to distinguish an empty datagram from an empty queue.
+// Read(nil) can discard a queued datagram. On macOS, it can also return
+// (0, nil) when the queue is empty.
 func (c *UDPConn) Read(buf []byte) (int, error) {
 	return adaptiveRead(func() (int, error) { return c.UDPSocket.Read(buf) }, &c.deadline)
 }

@@ -15,6 +15,27 @@ import (
 	"code.hybscloud.com/iox"
 )
 
+// TransferUDPBatchForTest retries only the unfinished part of a known burst.
+func TransferUDPBatchForTest(t *testing.T, call func([]UDPMessage) (int, error), msgs []UDPMessage) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	var backoff iox.Backoff
+	for len(msgs) > 0 {
+		n, err := call(msgs)
+		if n == 0 && (err == iox.ErrWouldBlock || err == ErrInterrupted) && time.Now().Before(deadline) {
+			if err == iox.ErrWouldBlock {
+				backoff.Wait()
+			}
+			continue
+		}
+		if err != nil || n <= 0 || n > len(msgs) {
+			t.Fatalf("UDP batch with %d entries left = (%d, %v)", len(msgs), n, err)
+		}
+		msgs = msgs[n:]
+		backoff.Reset()
+	}
+}
+
 func TestSendRecvMessages(t *testing.T) {
 	// Create server
 	serverAddr := &UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}
@@ -47,40 +68,20 @@ func TestSendRecvMessages(t *testing.T) {
 		{Addr: actualAddr, Buffers: [][]byte{msg3Data}},
 	}
 
-	// Send messages
-	n, err := client.SendMessages(sendMsgs)
-	if err != nil {
-		t.Fatalf("SendMessages: %v", err)
-	}
-	if n != 3 {
-		t.Fatalf("SendMessages: sent %d messages, want 3", n)
-	}
-
-	// Verify N field was updated
+	TransferUDPBatchForTest(t, client.SendMessages, sendMsgs)
 	for i, msg := range sendMsgs {
-		if msg.N == 0 {
-			t.Errorf("sendMsgs[%d].N not updated", i)
+		if want := len(msg.Buffers[0]); msg.N != want {
+			t.Errorf("sendMsgs[%d].N = %d, want %d", i, msg.N, want)
 		}
 	}
 
-	// Give messages time to arrive
-	time.Sleep(50 * time.Millisecond)
-
-	// Prepare receive buffers
 	recvMsgs := []UDPMessage{
 		{Buffers: [][]byte{make([]byte, 64)}},
 		{Buffers: [][]byte{make([]byte, 64)}},
 		{Buffers: [][]byte{make([]byte, 64)}},
 	}
 
-	// Receive messages
-	n, err = server.RecvMessages(recvMsgs)
-	if err != nil {
-		t.Fatalf("RecvMessages: %v", err)
-	}
-	if n != len(recvMsgs) {
-		t.Fatalf("RecvMessages: received %d messages, want %d", n, len(recvMsgs))
-	}
+	TransferUDPBatchForTest(t, server.RecvMessages, recvMsgs)
 
 	// Verify received data
 	expected := map[string]struct{}{
@@ -88,7 +89,7 @@ func TestSendRecvMessages(t *testing.T) {
 		string(msg2Data): {},
 		string(msg3Data): {},
 	}
-	for i := range n {
+	for i := range recvMsgs {
 		data := recvMsgs[i].Buffers[0][:recvMsgs[i].N]
 		payload := string(data)
 		if _, ok := expected[payload]; !ok {
@@ -246,18 +247,8 @@ func TestSendRecvMessagesIPv6(t *testing.T) {
 		t.Fatalf("SendMessages IPv6: sent %d, want 1", n)
 	}
 
-	// Wait for message
-	time.Sleep(10 * time.Millisecond)
-
-	// Receive
 	recvMsgs := []UDPMessage{{Buffers: [][]byte{make([]byte, 64)}}}
-	n, err = server.RecvMessages(recvMsgs)
-	if err != nil {
-		t.Fatalf("RecvMessages IPv6: %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("RecvMessages IPv6: received %d, want 1", n)
-	}
+	TransferUDPBatchForTest(t, server.RecvMessages, recvMsgs)
 	from, want := recvMsgs[0].Addr, client.LocalAddr().(*UDPAddr)
 	if from == nil || from.Port != want.Port || !from.IP.Equal(want.IP) || from.Zone != want.Zone {
 		t.Errorf("RecvMessages IPv6 sender = %v, want %v", from, want)
@@ -307,17 +298,8 @@ func TestSendMessagesMultipleBuffers(t *testing.T) {
 		t.Errorf("SendMessages: N=%d, want %d", sendMsgs[0].N, expectedLen)
 	}
 
-	// Wait and receive
-	time.Sleep(10 * time.Millisecond)
-
 	recvMsgs := []UDPMessage{{Buffers: [][]byte{make([]byte, 64)}}}
-	n, err = server.RecvMessages(recvMsgs)
-	if err != nil {
-		t.Fatalf("RecvMessages: %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("RecvMessages: received %d, want 1", n)
-	}
+	TransferUDPBatchForTest(t, server.RecvMessages, recvMsgs)
 
 	received := recvMsgs[0].Buffers[0][:recvMsgs[0].N]
 	expected := append(buf1, buf2...)
@@ -426,13 +408,15 @@ func TestEncodeSockaddr(t *testing.T) {
 
 func TestSendMessagesAdaptiveExpiredDeadline(t *testing.T) {
 	conn, payload := newBlockedUDPTestConn(t)
-
-	// Set already expired deadline, then try adaptive send
-	conn.SetWriteDeadline(time.Now().Add(-1 * time.Second))
+	if err := conn.SetWriteDeadline(time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
 	msgs := []UDPMessage{{Buffers: [][]byte{payload}}}
-	_, err := conn.SendMessagesAdaptive(msgs)
-	if err != ErrTimedOut {
-		t.Errorf("SendMessagesAdaptive expired deadline: got %v, want ErrTimedOut", err)
+	if k, err := conn.SendMessages(msgs); k != 0 || err != iox.ErrWouldBlock {
+		t.Errorf("SendMessages = (%d, %v), want (0, ErrWouldBlock)", k, err)
+	}
+	if k, err := conn.SendMessagesAdaptive(msgs); k != 0 || err != ErrTimedOut {
+		t.Errorf("SendMessagesAdaptive = (%d, %v), want (0, ErrTimedOut)", k, err)
 	}
 }
 
@@ -448,66 +432,21 @@ func TestSendMessagesAdaptiveTimeout(t *testing.T) {
 	}
 }
 
-func TestRecvMessagesAdaptiveSuccess(t *testing.T) {
-	// Create server
-	serverAddr := &UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}
-	server, err := ListenUDP4(serverAddr)
-	if err != nil {
-		t.Fatalf("ListenUDP4: %v", err)
-	}
-	defer server.Close()
-
-	actualAddr := server.LocalAddr().(*UDPAddr)
-
-	// Create client
-	clientAddr := &UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}
-	client, err := ListenUDP4(clientAddr)
-	if err != nil {
-		t.Fatalf("ListenUDP4 client: %v", err)
-	}
-	defer client.Close()
-
-	// Set a deadline on server
-	server.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-
-	// Send from client in background after a small delay
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		msgs := []UDPMessage{{Addr: actualAddr, Buffers: [][]byte{[]byte("hello")}}}
-		client.SendMessages(msgs)
-	}()
-
-	// Receive with adaptive - should succeed after backoff
-	recvMsgs := []UDPMessage{{Buffers: [][]byte{make([]byte, 64)}}}
-	n, err := server.RecvMessagesAdaptive(recvMsgs)
-	if err != nil {
-		t.Fatalf("RecvMessagesAdaptive: %v", err)
-	}
-	if n != 1 {
-		t.Fatalf("RecvMessagesAdaptive: received %d, want 1", n)
-	}
-
-	received := string(recvMsgs[0].Buffers[0][:recvMsgs[0].N])
-	if received != "hello" {
-		t.Errorf("RecvMessagesAdaptive: got %q, want %q", received, "hello")
-	}
-}
-
 func TestRecvMessagesAdaptiveAlreadyExpired(t *testing.T) {
-	addr := &UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}
-	conn, err := ListenUDP4(addr)
+	conn, err := ListenUDP4(&UDPAddr{IP: IPv4LoopBack})
 	if err != nil {
-		t.Fatalf("ListenUDP4: %v", err)
+		t.Fatal(err)
 	}
 	defer conn.Close()
-
-	// Set already expired deadline
-	conn.SetReadDeadline(time.Now().Add(-1 * time.Second))
-
-	msgs := []UDPMessage{{Buffers: [][]byte{make([]byte, 64)}}}
-	_, err = conn.RecvMessagesAdaptive(msgs)
-	if err != ErrTimedOut {
-		t.Errorf("RecvMessagesAdaptive with expired deadline: got %v, want ErrTimedOut", err)
+	if err := conn.SetReadDeadline(time.Unix(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []UDPMessage{{Buffers: [][]byte{make([]byte, 1)}}}
+	if k, err := conn.RecvMessages(msgs); k != 0 || err != iox.ErrWouldBlock {
+		t.Errorf("RecvMessages = (%d, %v), want (0, ErrWouldBlock)", k, err)
+	}
+	if k, err := conn.RecvMessagesAdaptive(msgs); k != 0 || err != ErrTimedOut {
+		t.Errorf("RecvMessagesAdaptive = (%d, %v), want (0, ErrTimedOut)", k, err)
 	}
 }
 

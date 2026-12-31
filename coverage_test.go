@@ -5988,58 +5988,6 @@ func TestWriteMsgUDP_ClosedSocket(t *testing.T) {
 	}
 }
 
-func TestWriteMsgUDP_WithOOB(t *testing.T) {
-	receiver, err := ListenUDP4(&UDPAddr{Port: 0})
-	if err != nil {
-		t.Fatalf("ListenUDP4: %v", err)
-	}
-	defer receiver.Close()
-
-	receiverAddr := receiver.laddr
-
-	sender, err := DialUDP4(nil, &UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: receiverAddr.Port})
-	if err != nil {
-		t.Fatalf("DialUDP4: %v", err)
-	}
-	defer sender.Close()
-
-	// Write with empty OOB
-	buf := []byte("test with oob")
-	oob := []byte{} // empty OOB
-	n, oobn, err := sender.WriteMsgUDP(buf, oob, nil)
-	if err != nil && err != iox.ErrWouldBlock {
-		t.Fatalf("WriteMsgUDP: %v", err)
-	}
-	t.Logf("WriteMsgUDP: n=%d, oobn=%d", n, oobn)
-}
-
-func TestReadMsgUDP_EmptyBuffers(t *testing.T) {
-	receiver, err := ListenUDP4(&UDPAddr{Port: 0})
-	if err != nil {
-		t.Fatalf("ListenUDP4: %v", err)
-	}
-	defer receiver.Close()
-
-	receiverAddr := receiver.laddr
-
-	// Send a packet
-	sender, err := DialUDP4(nil, &UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: receiverAddr.Port})
-	if err != nil {
-		t.Fatalf("DialUDP4: %v", err)
-	}
-	defer sender.Close()
-
-	sender.Write([]byte("test"))
-
-	// Read with empty payload buffer (only OOB)
-	time.Sleep(10 * time.Millisecond)
-	buf := make([]byte, 0) // empty payload buffer
-	oob := make([]byte, 256)
-	receiver.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-	n, oobn, flags, addr, err := receiver.ReadMsgUDP(buf, oob)
-	t.Logf("ReadMsgUDP empty buf: n=%d, oobn=%d, flags=%d, addr=%v, err=%v", n, oobn, flags, addr, err)
-}
-
 func TestSCTPDialer_Dial4_NilRemoteAddr(t *testing.T) {
 	dialer := &SCTPDialer{}
 	_, err := dialer.Dial4(nil, nil)
@@ -9041,6 +8989,9 @@ func TestDialUnix_Dgram(t *testing.T) {
 		t.Fatalf("DialUnix unixgram: %v", err)
 	}
 	defer conn.Close()
+	if got := conn.LocalAddr(); got != nil {
+		t.Errorf("LocalAddr() = %#v, want nil", got)
+	}
 }
 
 func TestDialUnix_Seqpacket_Cov(t *testing.T) {
@@ -9263,60 +9214,6 @@ func TestRawConn_WriteClosedFD(t *testing.T) {
 	}
 }
 
-func TestWriteMsgUDP_WithOOB_Cov2(t *testing.T) {
-	sock, err := NewUDPSocket4()
-	if err != nil {
-		t.Fatalf("NewUDPSocket4: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr4(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	// Test with OOB data
-	oob := make([]byte, 16)
-	_, _, err = conn.WriteMsgUDP([]byte("hello"), oob, &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9999})
-	_ = err
-}
-
-func TestWriteMsgUDP_IPv6Addr(t *testing.T) {
-	sock, err := NewUDPSocket6()
-	if err != nil {
-		t.Fatalf("NewUDPSocket6: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv6loopback, Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr6(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	_, _, err = conn.WriteMsgUDP([]byte("hello"), nil, &UDPAddr{IP: net.IPv6loopback, Port: 9999})
-	_ = err
-}
-
-func TestWriteMsgUDP_NilAddr(t *testing.T) {
-	sock, err := NewUDPSocket4()
-	if err != nil {
-		t.Fatalf("NewUDPSocket4: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr4(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	// Nil addr - sendmsg without destination (will fail on unconnected socket)
-	_, _, err = conn.WriteMsgUDP([]byte("hello"), nil, nil)
-	_ = err
-}
-
 func TestWriteMsgUDP_ClosedFD(t *testing.T) {
 	sock, err := NewUDPSocket4()
 	if err != nil {
@@ -9329,24 +9226,6 @@ func TestWriteMsgUDP_ClosedFD(t *testing.T) {
 	if err != ErrClosed {
 		t.Errorf("expected ErrClosed, got %v", err)
 	}
-}
-
-func TestWriteMsgUDP_EmptyBuffer(t *testing.T) {
-	sock, err := NewUDPSocket4()
-	if err != nil {
-		t.Fatalf("NewUDPSocket4: %v", err)
-	}
-	laddr := &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0}
-	if err := sock.Bind(udpAddrToSockaddr4(laddr)); err != nil {
-		sock.Close()
-		t.Fatalf("bind: %v", err)
-	}
-	conn := &UDPConn{UDPSocket: sock, laddr: laddr}
-	defer conn.Close()
-
-	// Empty buffer
-	_, _, err = conn.WriteMsgUDP(nil, nil, &UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9999})
-	_ = err
 }
 
 // --- ListenTCP/UDP bind error paths ---
@@ -10620,6 +10499,12 @@ func TestUnixConnPair_AllTypes(t *testing.T) {
 			}
 			defer pair[0].Close()
 			defer pair[1].Close()
+
+			for i, c := range pair {
+				if got := c.LocalAddr(); got != nil {
+					t.Errorf("pair[%d].LocalAddr() = %#v, want nil", i, got)
+				}
+			}
 
 			// Verify both ends work
 			testData := []byte("ping")

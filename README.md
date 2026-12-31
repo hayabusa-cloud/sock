@@ -13,7 +13,7 @@ Nonblocking socket I/O and direct file descriptor access for Go on Unix.
 
 Package `sock` is a Go library for nonblocking TCP, UDP, and Unix domain sockets. It lets you choose who waits for a socket to become ready. An event loop can try a read, serve other connections, and come back when data arrives. A goroutine handling one connection can set a deadline and let `sock` retry the same read.
 
-Even a read that returns zero bytes can change what your program should do. On a UDP socket with a nonempty buffer, `(0, iox.ErrWouldBlock)` means the queue is empty. `(0, nil)` means you received an empty datagram. The count tells you how much data moved. The error and the kind of socket tell you what to do next.
+The byte count tells you how much data moved. The error and the socket type tell you what to do next. When reading UDP into a nonempty buffer, `(0, iox.ErrWouldBlock)` means the queue is empty. Wait for readability and retry. With `(0, nil)`, deliver the empty datagram.
 
 ## Installation
 
@@ -54,7 +54,9 @@ fmt.Println(n, err)
 
 The [example](example_linux_test.go) prints `0 true` followed by `0 <nil>`. `DialUDP4` sets the peer for `Read` and `Write`. To serve several peers, pass the sender's address from `ReadFrom` to `WriteTo`. [UDP echo examples](examples/udp_test.go)
 
-By default, each successful read consumes one datagram, even with an empty buffer. Make room for the largest datagram you expect. Any bytes that do not fit are discarded.
+By default, `Read` takes one datagram from the queue and discards any bytes that do not fit. Make room for the largest datagram you expect. `Read(nil)` can discard a whole datagram. On macOS, it can also return `(0, nil)` when the queue is empty.
+
+With a four-byte buffer, `Read` copies `"ping"` and returns `(4, nil)` for both `"ping"` and `"ping!"`. On Linux, `ReadMsgUDP` tells them apart. It sets `sock.MSG_TRUNC` only for `"ping!"`.
 
 ## TCP streams
 
@@ -121,9 +123,9 @@ In the Strike–Spin–Adapt model, `sock` starts with a nonblocking system call
 
 ## UDP batches on Linux
 
-`SendMessages` and `RecvMessages` use `sendmmsg` and `recvmmsg`. Each call returns a count of messages and stays nonblocking even with a deadline. The `Adaptive` variants honor the corresponding deadline.
+`SendMessages` and `RecvMessages` use `sendmmsg` and `recvmmsg`. Both return a message count and stay nonblocking even with a deadline. The `Adaptive` variants use the deadline to retry when the socket would block. A successful call can process only part of a batch.
 
-In this example a socket sends two datagrams to itself. The buffers `"pi"` and `"ng"` belong to one message. The second message is empty. Each loop advances by `k` entries, so a short batch leaves only the remaining messages to process.
+This socket sends two datagrams to itself. The buffers `"pi"` and `"ng"` form one message. The second message is empty. If the first send returns `(1, nil)`, `pending[k:]` leaves just the empty datagram to send.
 
 ```go
 conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
@@ -153,6 +155,9 @@ in := []sock.UDPMessage{
 for len(in) > 0 {
 	k, err := conn.RecvMessagesAdaptive(in)
 	for _, msg := range in[:k] {
+		if msg.Flags&(sock.MSG_TRUNC|sock.MSG_CTRUNC) != 0 {
+			panic("truncated UDP message")
+		}
 		fmt.Println(msg.N, msg.NN)
 	}
 	in = in[k:]
@@ -162,7 +167,9 @@ for len(in) > 0 {
 }
 ```
 
-The example prints `4 0` and `0 0` in either order. `N` counts payload bytes across `Buffers` and `NN` counts control bytes. Read control data from `OOB[:NN]` and inspect `Flags` for `MSG_TRUNC` (payload) or `MSG_CTRUNC` (control data). For one message with control data, use `ReadMsgUDP` or `WriteMsgUDP`.
+The example prints `4 0` and `0 0` in either order. `N` counts payload bytes across `Buffers`, and `NN` counts control bytes in `OOB[:NN]`.
+
+Check `Flags` for lost payload bytes (`MSG_TRUNC`) and lost control data (`MSG_CTRUNC`). A received message with `N == 0` has an empty payload only if `MSG_TRUNC` is clear. For a single message with control data, use `ReadMsgUDP` or `WriteMsgUDP`.
 
 `UDP_SEGMENT` can split one outgoing message into several datagrams. `UDP_GRO` can combine several datagrams into one incoming message. Allow room for the combined payload and use the segment size in the `UDP_GRO` control message to separate the datagrams.
 

@@ -13,7 +13,7 @@
 
 `sock` 是一个 Go 语言库，提供非阻塞的 TCP、UDP 和 Unix 域套接字。套接字尚未就绪时，由谁来等待取决于应用的设计。事件循环可以先尝试读取，再去处理其他连接，等数据到达后回来重试。专门处理一个连接的 goroutine 则可以设置截止时间，让 `sock` 在调用内部重试。
 
-即使读取的字节数为零，下一步的操作也可能不同。用非空缓冲区读取 UDP 套接字时，`(0, iox.ErrWouldBlock)` 表示接收队列为空，`(0, nil)` 表示收到了一个空数据报。字节数告诉你传输了多少数据，错误值和套接字类型则决定接下来该做什么。
+字节数表示传输了多少数据，错误值和套接字类型决定下一步操作。用非空缓冲区读取 UDP 套接字时，`(0, iox.ErrWouldBlock)` 表示接收队列为空，等套接字可读后再试。`(0, nil)` 表示收到了一个空数据报，应将它交给应用处理。
 
 ## 安装
 
@@ -54,7 +54,9 @@ fmt.Println(n, err)
 
 [示例](example_linux_test.go)依次输出 `0 true` 和 `0 <nil>`。`DialUDP4` 为 `Read` 和 `Write` 设置对端。要服务多个对端，可以将 `ReadFrom` 返回的发送方地址传给 `WriteTo`。[UDP 回显示例](examples/udp_test.go)
 
-默认情况下，每次成功读取都会从队列中取出一个数据报，即使缓冲区长度为零也是如此。请确保缓冲区能容纳预期收到的最大数据报。超出缓冲区容量的字节会被丢弃。
+默认情况下，`Read` 从队列中取出一个数据报，丢弃缓冲区容纳不下的字节。请确保缓冲区能容纳预期收到的最大数据报。`Read(nil)` 可能会丢弃整个数据报。在 macOS 上，即使队列为空，它也可能返回 `(0, nil)`。
+
+如果缓冲区只有 4 字节，无论数据报是 `"ping"` 还是 `"ping!"`，`Read` 都会复制 `"ping"` 并返回 `(4, nil)`。在 Linux 上，可以用 `ReadMsgUDP` 区分这两种情况。只有收到 `"ping!"` 时，它才会设置 `sock.MSG_TRUNC` 标志。
 
 ## TCP 字节流
 
@@ -121,9 +123,9 @@ fmt.Println(n, received.String(), err)
 
 ## Linux 上的 UDP 批量收发
 
-`SendMessages` 和 `RecvMessages` 分别使用 `sendmmsg` 和 `recvmmsg`。两者都返回消息条数，即使设置了截止时间也保持非阻塞。带 `Adaptive` 后缀的方法会使用对应方向的截止时间。
+`SendMessages` 和 `RecvMessages` 分别使用 `sendmmsg` 和 `recvmmsg`。两者都返回消息条数，即使设置了截止时间也保持非阻塞。带 `Adaptive` 后缀的方法在操作会阻塞时根据截止时间决定是否重试。一次调用即使成功，也可能只处理了批次中的部分消息。
 
-本例用一个套接字给自己发送两个数据报。`"pi"` 和 `"ng"` 两个缓冲区属于同一条消息，第二条消息为空。每轮循环前进 `k` 个条目，因此一次只处理了部分消息时，下一轮只需处理剩余的消息。
+本例用一个套接字给自己发送两个数据报。`"pi"` 和 `"ng"` 两个缓冲区组成一条消息，第二条消息为空。如果第一次发送返回 `(1, nil)`，`pending[k:]` 中就只剩下待发送的空数据报。
 
 ```go
 conn, err := sock.ListenUDP4(&sock.UDPAddr{IP: sock.IPv4LoopBack})
@@ -153,6 +155,9 @@ in := []sock.UDPMessage{
 for len(in) > 0 {
 	k, err := conn.RecvMessagesAdaptive(in)
 	for _, msg := range in[:k] {
+		if msg.Flags&(sock.MSG_TRUNC|sock.MSG_CTRUNC) != 0 {
+			panic("truncated UDP message")
+		}
 		fmt.Println(msg.N, msg.NN)
 	}
 	in = in[k:]
@@ -162,7 +167,9 @@ for len(in) > 0 {
 }
 ```
 
-示例输出 `4 0` 和 `0 0` 两行，顺序不限。`N` 是 `Buffers` 中各缓冲区合计的有效载荷字节数，`NN` 是控制数据的字节数。从 `OOB[:NN]` 读取控制数据，并检查 `Flags` 中的 `MSG_TRUNC`（有效载荷截断）和 `MSG_CTRUNC`（控制数据截断）。收发附带控制数据的单条消息时，使用 `ReadMsgUDP` 或 `WriteMsgUDP`。
+示例输出 `4 0` 和 `0 0` 两行，顺序不限。`N` 是 `Buffers` 中各缓冲区合计的有效载荷字节数，`NN` 是 `OOB[:NN]` 中的控制数据字节数。
+
+检查 `Flags`，确认有效载荷（`MSG_TRUNC`）或控制数据（`MSG_CTRUNC`）是否被截断。`N == 0` 时，只有在 `MSG_TRUNC` 未置位的情况下，才能确认有效载荷为空。收发附带控制数据的单条消息时，使用 `ReadMsgUDP` 或 `WriteMsgUDP`。
 
 发送时，`UDP_SEGMENT` 可以将一条消息拆分为多个数据报。接收时，`UDP_GRO` 可以将多个数据报合并为一条消息。请为合并后的全部有效载荷预留足够的空间，并根据 `UDP_GRO` 控制消息中的分段大小拆分出各个数据报。
 

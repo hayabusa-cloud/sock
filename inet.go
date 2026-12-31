@@ -24,7 +24,7 @@ var (
 	// IPv4LoopBack is an IPv4 address representing the loopback address (127.0.0.1).
 	IPv4LoopBack = net.IPv4(127, 0, 0, 1)
 
-	// IPv6LoopBack is an IPv6 address representing the loopback address (::).
+	// IPv6LoopBack is an IPv6 address representing the loopback address (::1).
 	IPv6LoopBack = net.IPv6loopback
 )
 

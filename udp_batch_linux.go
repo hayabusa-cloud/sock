@@ -12,38 +12,39 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// UDPMessage represents a single message for batch UDP operations.
-// Used with SendMessages and RecvMessages for high-throughput UDP I/O.
+// UDPMessage describes one entry in a UDP send or receive batch.
 type UDPMessage struct {
-	// Addr is the remote address. For SendMessages, this is the destination.
-	// For RecvMessages, this is populated with the source address.
+	// Addr is the destination on send and the source on receive.
+	// A nil destination uses the connected peer. An explicit destination
+	// applies only to this entry and leaves the connected peer unchanged.
 	Addr *UDPAddr
 
-	// Buffers holds the data buffers. For SendMessages, data is read from
-	// these buffers. For RecvMessages, data is written to these buffers.
+	// Buffers holds successive parts of one payload. With no buffers, a
+	// send transmits an empty payload and a receive discards the payload.
 	Buffers [][]byte
 
-	// OOB holds ancillary data. After a receive, OOB[:NN] holds the bytes copied.
+	// OOB holds control data. A send uses all of OOB. A receive fills
+	// OOB[:NN] without changing the slice length.
 	OOB []byte
 
-	// Flags contains message flags (e.g., MSG_TRUNC, MSG_CTRUNC).
+	// Flags reports receive flags, including [MSG_TRUNC] for a truncated
+	// payload and [MSG_CTRUNC] for truncated control data.
 	Flags int
 
-	// N is the number of bytes transferred. For SendMessages, this is set
-	// after a successful send. For RecvMessages, this is the number of bytes
-	// received into Buffers.
+	// N counts payload bytes sent or copied across Buffers. On receive,
+	// N == 0 indicates an empty payload only when [MSG_TRUNC] is clear.
 	N int
 
-	// NN is the number of control bytes submitted on send or copied into OOB on receive.
+	// NN counts control bytes submitted on send or copied into OOB on receive.
 	NN int
 }
 
-// SendMessages sends multiple UDP messages in a single syscall.
-// Returns the number of messages sent and any error.
-// Non-blocking: returns iox.ErrWouldBlock if the socket buffer is full.
+// SendMessages sends a batch in one nonblocking system call, ignoring the
+// write deadline. It returns the number of messages sent and any error.
+// If the first send would block, it returns (0, iox.ErrWouldBlock).
 //
-// Each message in msgs should have Addr and Buffers populated.
-// Each successfully sent message reports its payload and control byte counts in N and NN.
+// A short send can return a nil error. If the call sends k messages,
+// only msgs[:k] have updated N and NN counts. To continue, pass msgs[k:].
 func (c *UDPConn) SendMessages(msgs []UDPMessage) (int, error) {
 	if len(msgs) == 0 {
 		return 0, nil
@@ -102,13 +103,13 @@ func (c *UDPConn) SendMessages(msgs []UDPMessage) (int, error) {
 	return int(n), nil
 }
 
-// RecvMessages receives multiple UDP messages in a single syscall.
-// Returns the number of messages received and any error.
-// Non-blocking: returns iox.ErrWouldBlock if no data is available.
+// RecvMessages receives a batch in one nonblocking system call, ignoring the
+// read deadline. It returns the number of messages received and any error.
+// With a nonempty batch and no data available, it returns (0, iox.ErrWouldBlock).
 //
-// Each message in msgs should have Buffers pre-allocated.
-// Each received message reports its sender in Addr, message flags in Flags,
-// payload bytes in N, and control bytes in NN. The OOB slice keeps its input length.
+// Supply payload and control buffers in each entry. If the call receives
+// k messages, inspect only msgs[:k]. Empty and truncated messages each
+// count as one entry. Check Flags for truncation before using the data.
 func (c *UDPConn) RecvMessages(msgs []UDPMessage) (int, error) {
 	if len(msgs) == 0 {
 		return 0, nil
@@ -189,16 +190,18 @@ func encodeSockaddr(addr *UDPAddr, raw *RawSockaddrAny) {
 	}
 }
 
-// SendMessagesAdaptive sends multiple UDP messages with deadline support.
-// If a write deadline is set, retries with backoff until success or timeout.
+// SendMessagesAdaptive retries [UDPConn.SendMessages] on iox.ErrWouldBlock
+// while the write deadline is in the future. It returns after the first
+// successful call, even if some messages remain unsent.
 func (c *UDPConn) SendMessagesAdaptive(msgs []UDPMessage) (int, error) {
 	return adaptiveWrite(func() (int, error) {
 		return c.SendMessages(msgs)
 	}, &c.deadline)
 }
 
-// RecvMessagesAdaptive receives multiple UDP messages with deadline support.
-// If a read deadline is set, retries with backoff until success or timeout.
+// RecvMessagesAdaptive retries [UDPConn.RecvMessages] on iox.ErrWouldBlock
+// while the read deadline is in the future. It returns after the first
+// successful call, even if the batch has room for more.
 func (c *UDPConn) RecvMessagesAdaptive(msgs []UDPMessage) (int, error) {
 	return adaptiveRead(func() (int, error) {
 		return c.RecvMessages(msgs)

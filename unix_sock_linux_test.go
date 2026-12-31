@@ -2,107 +2,61 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-//go:build linux && sock_uds
+//go:build linux
 
 package sock_test
 
 import (
-	"bytes"
-	"io"
 	"testing"
+	"time"
 
-	"code.hybscloud.com/iox"
 	"code.hybscloud.com/sock"
 )
 
 func TestUnixSocket_ReadWrite(t *testing.T) {
-	addr0, err := sock.ResolveUnixAddr("unixpacket", "@")
+	const network = "unixpacket"
+	ln, err := sock.ListenUnix(network, &sock.UnixAddr{Net: network})
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
-	p := []byte("test0123456789")
-	wait := make(chan struct{}, 1)
-	go func() {
-		lis, err := sock.ListenUnix(addr0)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer lis.Close()
-		wait <- struct{}{}
-		conn, err := lis.Accept()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		buf := make([]byte, len(p))
-		for {
-			r := sock.NewMessageReader(conn)
-			rn, err := r.Read(buf)
-			if err != nil {
-				t.Errorf("read message: %v", err)
-				return
-			}
-			if rn != len(p) || !bytes.Equal(p, buf[:rn]) {
-				t.Errorf("read message expected %s but got %s", p, buf[:rn])
-				return
-			}
-			w := sock.NewMessageWriter(conn)
-			wn, err := w.Write(buf[:rn])
-			if err != nil {
-				t.Errorf("write message: %v", err)
-				return
-			}
-			if wn != rn {
-				t.Errorf("short write")
-				return
-			}
-			break
-		}
-	}()
+	defer ln.Close()
 
-	addr1, err := sock.ResolveUnixAddr("unixpacket", "@")
+	client, err := sock.DialUnix(network, &sock.UnixAddr{Net: network}, ln.Addr().(*sock.UnixAddr))
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
+	defer client.Close()
 
-	<-wait
-	conn, err := sock.DialUnix(addr1, addr0)
+	deadline := time.Now().Add(2 * time.Second)
+	ln.SetDeadline(deadline)
+	server, err := ln.Accept()
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer server.Close()
+	client.SetDeadline(deadline)
+	server.SetDeadline(deadline)
 
-	for sw := sock.NewParamSpinWait(); !sw.Closed(); sw.Once() {
-		w := sock.NewMessageWriter(conn)
-		n, err := w.Write(p)
-		if err != nil {
-			t.Error(err)
-			return
+	// Queue all three records so the empty one must retain its place.
+	records := []string{"ping", "", "pong"}
+	for _, record := range records {
+		if n, err := client.Write([]byte(record)); err != nil || n != len(record) {
+			t.Fatalf("Write(%q) = %d, %v", record, n, err)
 		}
-		if n != len(p) {
-			t.Error(io.ErrShortWrite)
-			return
+	}
+	for _, want := range records {
+		var buf [16]byte
+		n, err := server.Read(buf[:])
+		if err != nil || string(buf[:n]) != want {
+			t.Fatalf("server Read = %q, %v, want %q", buf[:n], err, want)
 		}
-
-		buf := make([]byte, len(p))
-		r := sock.NewMessageReader(conn)
-		n, err = r.Read(buf)
-		if err == iox.ErrWouldBlock {
-			continue
+		if sent, err := server.Write(buf[:n]); err != nil || sent != n {
+			t.Fatalf("echo Write(%q) = %d, %v", want, sent, err)
 		}
-		if err != nil {
-			t.Error(err)
-			return
+		var reply [16]byte
+		n, err = client.Read(reply[:])
+		if err != nil || string(reply[:n]) != want {
+			t.Fatalf("client Read = %q, %v, want %q", reply[:n], err, want)
 		}
-
-		if !bytes.Equal(buf, p) {
-			t.Errorf("unix socket read expected %s but %s", p, buf)
-			return
-		}
-		break
 	}
 }
