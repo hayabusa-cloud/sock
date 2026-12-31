@@ -110,11 +110,19 @@ type UDPConn struct {
 	deadline deadlineState
 }
 
+// LocalAddr returns the local address cached when dialing or listening.
+// If you supplied a local address when dialing, LocalAddr returns that
+// address, including any wildcard IP or zero port.
+//
+// On Linux, disconnecting and reconnecting can change the local port
+// without updating LocalAddr. Use [GetSockname] for the current binding.
+//
 //go:nosplit
 func (c *UDPConn) LocalAddr() Addr { return c.laddr }
 
 // Connect sets the default datagram peer and refreshes [UDPConn.RemoteAddr].
-// Call it with exclusive access to the connection.
+// It leaves [UDPConn.LocalAddr] unchanged.
+// Call Connect with exclusive access to the connection.
 //
 // On Linux, datagrams queued before a peer change remain available.
 // Use [UDPConn.ReadFrom] to identify the sender of each datagram.

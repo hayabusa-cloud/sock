@@ -106,6 +106,7 @@ func TestUDPConnConnect(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer d.Close()
+			initialLocal := d.LocalAddr().String()
 			if n, err := a.WriteTo([]byte{'a'}, d.LocalAddr()); err != nil || n != 1 {
 				t.Fatalf("WriteTo = (%d, %v)", n, err)
 			}
@@ -133,6 +134,15 @@ func TestUDPConnConnect(t *testing.T) {
 			}
 			if n, err := d.Write(nil); n != 0 || err != sock.ErrNotConnected {
 				t.Fatalf("Write after disconnect = (%d, %v)", n, err)
+			}
+
+			// Linux may assign a different port when the socket reconnects.
+			if err := d.Connect(sock.UDPAddrToSockaddr(addr)); err != nil {
+				t.Fatal(err)
+			}
+			checkDatagramPeer(t, d, a)
+			if got := d.LocalAddr(); got == nil || got.String() != initialLocal {
+				t.Errorf("LocalAddr after reconnect = %v, want %s", got, initialLocal)
 			}
 		})
 	}

@@ -46,6 +46,8 @@ On success, these methods refresh `RemoteAddr()` from the kernel. It returns `ni
 
 After `DialUDP`, `DialUDP4`, or `DialUDP6`, `RemoteAddr()` reports the requested destination. If you dial `0.0.0.0` or `::`, use `sock.GetPeername(c.FD())` to find the peer the kernel selected.
 
+`UDPConn.Connect` leaves `LocalAddr()` unchanged. On Linux, disconnecting with `AF_UNSPEC` can release an automatically assigned port. After reconnecting, call `sock.GetSockname(c.FD())` for the current binding.
+
 ### Linux UDP messages
 
 For `WriteMsgUDP` and each `SendMessages` entry, a `nil` destination uses the connected peer. An explicit address overrides the destination for one message and leaves the peer unchanged. To exchange messages with several peers, use an unconnected socket and supply a destination for every send.
