@@ -89,10 +89,17 @@ type UnixConn struct {
 	deadline deadlineState
 }
 
-// LocalAddr returns the local address.
+// LocalAddr returns the local address, or nil for an unnamed endpoint.
+// Both ends of [UnixConnPair] and clients dialed with a nil local address
+// are unnamed.
 //
 //go:nosplit
-func (c *UnixConn) LocalAddr() Addr { return c.laddr }
+func (c *UnixConn) LocalAddr() Addr {
+	if c.laddr == nil {
+		return nil
+	}
+	return c.laddr
+}
 
 // Connect connects the socket to addr. For Unix datagrams it also
 // refreshes [UnixConn.RemoteAddr]. Call it with exclusive access to the connection.

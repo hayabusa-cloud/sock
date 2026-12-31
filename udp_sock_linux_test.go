@@ -2,93 +2,45 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-//go:build linux && sock_udp
+//go:build linux
 
 package sock_test
 
 import (
-	"bytes"
-	"io"
-	"runtime"
 	"testing"
 
-	"code.hybscloud.com/iox"
 	"code.hybscloud.com/sock"
 )
 
 func TestUDPSocket_ReadWrite(t *testing.T) {
-	addr0, err := sock.ResolveUDPAddr("udp6", "[::1]:8088")
+	server := listenUDPLoopback(t, "udp6")
+	client, err := sock.DialUDP6(nil, server.LocalAddr().(*sock.UDPAddr))
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
-	p := []byte("test0123456789")
-	wait := make(chan struct{}, 1)
-	go func() {
-		conn, err := sock.ListenUDP6(addr0)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		buf := make([]byte, len(p))
-		wait <- struct{}{}
-		for {
-			_, addr, err := conn.RecvFrom(buf)
-			if err == iox.ErrWouldBlock {
-				runtime.Gosched()
-				continue
-			}
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			_, err = conn.SendTo(buf, addr)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-		}
-	}()
+	defer client.Close()
 
-	addr1, err := sock.ResolveUDPAddr("udp6", "[::1]:8089")
-	if err != nil {
-		t.Error(err)
-		return
-	}
-
-	<-wait
-	conn, err := sock.DialUDP6(addr1, addr0)
-	if err != nil {
-		t.Error(err)
-		return
-	}
-
-	for {
-		n, err := conn.Write(p)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		if n != len(p) {
-			t.Error(io.ErrShortWrite)
-			return
+	wantSender := client.LocalAddr().(*sock.UDPAddr).AddrPort()
+	for _, payload := range []string{"ping", "", "pong"} {
+		if n, err := client.Write([]byte(payload)); err != nil || n != len(payload) {
+			t.Fatalf("Write(%q) = %d, %v", payload, n, err)
 		}
 
-		buf := make([]byte, len(p))
-		n, err = conn.Read(buf)
-		if err == iox.ErrWouldBlock {
-			runtime.Gosched()
-			continue
+		waitForUDPDatagram(t, server)
+		var buf [16]byte
+		n, from, err := server.RecvFrom(buf[:])
+		if err != nil || from == nil || from.AddrPort() != wantSender || string(buf[:n]) != payload {
+			t.Fatalf("RecvFrom = %q from %v, %v, want %q from %v", buf[:n], from, err, payload, wantSender)
 		}
-		if err != nil {
-			t.Error(err)
-			return
+		if sent, err := server.SendTo(buf[:n], from); err != nil || sent != n {
+			t.Fatalf("SendTo(%q) = %d, %v", payload, sent, err)
 		}
 
-		if !bytes.Equal(buf, p) {
-			t.Errorf("udp read expected %s but %s", p, buf)
-			return
+		waitForUDPDatagram(t, client)
+		var reply [16]byte
+		n, err = client.Read(reply[:])
+		if err != nil || string(reply[:n]) != payload {
+			t.Fatalf("Read = %q, %v, want %q", reply[:n], err, payload)
 		}
-		break
 	}
 }

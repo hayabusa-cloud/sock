@@ -29,7 +29,9 @@ By default, `UDPConn.Read` takes one queued datagram and discards any bytes that
 
 A successful connected `Write(nil)` sends one empty datagram. The underlying `FD().Read(nil)` and `FD().Write(nil)` skip the syscall.
 
-`UnixConn` also preserves empty records on `unixgram` and `unixpacket`. `ReadFrom` can return a `nil` address for an unnamed sender. For `WriteTo`, match `UnixAddr.Net` to the socket kind.
+`UnixConn` also preserves empty records on `unixgram` and `unixpacket`. For `WriteTo`, match `UnixAddr.Net` to the socket kind.
+
+`LocalAddr()` returns `nil` on both ends of `UnixConnPair` and on clients created by `DialUnix(network, nil, peer)`. For a datagram from an unnamed sender, `ReadFrom` returns a `nil` source address. Bind the sender to a name if it needs a reply.
 
 ### Change a datagram peer
 
@@ -68,5 +70,5 @@ In a [batch](../examples/udp_test.go), `k` counts messages. After a short send, 
 Run the stream and message checks from the module root on Linux.
 
 ```sh
-go test -count=1 -timeout=120s -run '^Test(TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|DialUDPUnspecifiedPeer|UDPConnConnect|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageDestinations|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
+go test -count=1 -timeout=120s -run '^Test((TCP|UDP|Unix)Socket_ReadWrite|TCPStreamCopy|UDPReadIntoEmptyBuffer|ConnectedUDPDatagrams|DialUDPUnspecifiedPeer|UDPConnConnect|DialUnix|DialUnix_Dgram|UnixConnPair_AllTypes|UnixReadFromUnnamedSender|UnixgramConnect|UnixPacketRecords|UDPDatagramErrorCounts|UDPMessageDestinations|UDPMessageControlCounts|UDPBatch.*)$' . ./examples
 ```

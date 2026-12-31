@@ -8989,6 +8989,9 @@ func TestDialUnix_Dgram(t *testing.T) {
 		t.Fatalf("DialUnix unixgram: %v", err)
 	}
 	defer conn.Close()
+	if got := conn.LocalAddr(); got != nil {
+		t.Errorf("LocalAddr() = %#v, want nil", got)
+	}
 }
 
 func TestDialUnix_Seqpacket_Cov(t *testing.T) {
@@ -10496,6 +10499,12 @@ func TestUnixConnPair_AllTypes(t *testing.T) {
 			}
 			defer pair[0].Close()
 			defer pair[1].Close()
+
+			for i, c := range pair {
+				if got := c.LocalAddr(); got != nil {
+					t.Errorf("pair[%d].LocalAddr() = %#v, want nil", i, got)
+				}
+			}
 
 			// Verify both ends work
 			testData := []byte("ping")

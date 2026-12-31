@@ -2,105 +2,59 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-//go:build linux && sock_tcp
+//go:build linux
 
 package sock_test
 
 import (
-	"bytes"
-	"io"
+	"strings"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/sock"
 )
 
 func TestTCPSocket_ReadWrite(t *testing.T) {
-	addr0, err := sock.ResolveTCPAddr("tcp6", "[::1]:8088")
+	ln, err := sock.ListenTCP6(&sock.TCPAddr{IP: sock.IPv6LoopBack})
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
-	p := []byte("test0123456789")
-	wait := make(chan struct{}, 1)
-	go func() {
-		lis, err := sock.ListenTCP6(addr0)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		wait <- struct{}{}
-		conn, err := lis.Accept()
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		buf := make([]byte, len(p))
-		for {
-			r := sock.NewMessageReader(conn, sock.MessageOptionsTCPSocket)
-			rn, err := r.Read(buf)
-			if err != nil {
-				t.Errorf("read message: %v", err)
-				return
-			}
-			if rn != len(p) || !bytes.Equal(p, buf[:rn]) {
-				t.Errorf("read message expected %s but got %s", p, buf[:rn])
-				return
-			}
-			w := sock.NewMessageWriter(conn, sock.MessageOptionsTCPSocket)
-			wn, err := w.Write(buf[:rn])
-			if err != nil {
-				t.Errorf("write message: %v", err)
-				return
-			}
-			if wn != rn {
-				t.Errorf("short write")
-				return
-			}
-			break
-		}
-	}()
+	defer ln.Close()
 
-	addr1, err := sock.ResolveTCPAddr("tcp6", "[::1]:8089")
+	const timeout = 2 * time.Second
+	dialer := sock.TCPDialer{Timeout: timeout}
+	client, err := dialer.Dial6(nil, ln.Addr().(*sock.TCPAddr))
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
+	defer client.Close()
 
-	<-wait
-	conn, err := sock.DialTCP6(addr1, addr0)
+	deadline := time.Now().Add(timeout)
+	ln.SetDeadline(deadline)
+	server, err := ln.Accept()
 	if err != nil {
-		t.Error(err)
-		return
+		t.Fatal(err)
 	}
+	defer server.Close()
+	client.SetDeadline(deadline)
+	server.SetDeadline(deadline)
 
-	for sw := sock.NewParamSpinWait(); !sw.Closed(); sw.Once() {
-		w := sock.NewMessageWriter(conn, sock.MessageOptionsTCPSocket)
-		n, err := w.Write(p)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		if n != len(p) {
-			t.Error(io.ErrShortWrite)
-			return
-		}
-
-		buf := make([]byte, len(p))
-		r := sock.NewMessageReader(conn, sock.MessageOptionsTCPSocket)
-		n, err = r.Read(buf)
-		if err == iox.ErrWouldBlock {
-			continue
-		}
-		if err != nil {
-			t.Error(err)
-			return
-		}
-
-		if !bytes.Equal(buf, p) {
-			t.Errorf("udp read expected %s but %s", p, buf)
-			return
-		}
-		break
+	const payload = "hello tcp"
+	const size = int64(len(payload))
+	if _, err := iox.CopyN(client, strings.NewReader(payload), size); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	// Echo the stream in chunks smaller than the request.
+	var buf [3]byte
+	if _, err := iox.CopyNBuffer(server, server, size, buf[:]); err != nil {
+		t.Fatalf("echo: %v", err)
+	}
+	var reply strings.Builder
+	if _, err := iox.CopyN(&reply, client, size); err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	if got := reply.String(); got != payload {
+		t.Fatalf("reply = %q, want %q", got, payload)
 	}
 }

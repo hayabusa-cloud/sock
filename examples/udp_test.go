@@ -88,15 +88,15 @@ func TestUDPConnectedMode(t *testing.T) {
 	defer srv.Close()
 	srvAddr := srv.LocalAddr().(*sock.UDPAddr)
 
-	// 2. Client: connected mode (locked to server address).
-	// connect(2) on a UDP socket sets the default destination.
+	// 2. Use the server as the default destination. The client receives
+	// datagrams only from that peer.
 	client, err := sock.DialUDP4(nil, srvAddr)
 	if err != nil {
 		t.Fatalf("DialUDP4: %v", err)
 	}
 	defer client.Close()
 
-	// 3. Client writes using Write (not WriteTo — address is implicit).
+	// 3. Write sends to the default destination.
 	client.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	msg := []byte("connected udp")
 	if _, err := client.Write(msg); err != nil {
